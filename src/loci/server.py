@@ -1,11 +1,11 @@
-"""mem_core_mcp.server — MCP server (fastmcp) for the mem-core memory system.
+"""loci.server — MCP server (fastmcp) for the mem-core memory system.
 
 Exposes four thin tools over mem_core:
 
-* ``mem_core_status`` — memory store statistics (counts + path).
-* ``mem_core_recall`` — hybrid retrieval (vector + lexical → RRF fusion).
-* ``mem_core_save`` — ingest a single piece of content.
-* ``mem_core_fetch`` — retrieve full content by memory id.
+* ``loci_status`` — memory store statistics (counts + path).
+* ``loci_recall`` — hybrid retrieval (vector + lexical → RRF fusion).
+* ``loci_save`` — ingest a single piece of content.
+* ``loci_fetch`` — retrieve full content by memory id.
 
 All tools accept optional ``db`` (default "mem-core.db"),
 ``provider`` (default "config", "fake" or "config"), and
@@ -123,7 +123,7 @@ async def _cache_build_store_async(
     return result
 
 
-mcp = FastMCP(name="mem-core")
+mcp = FastMCP(name="loci")
 
 
 def main() -> None:
@@ -137,7 +137,7 @@ def main() -> None:
 
 
 @mcp.tool()
-async def mem_core_status(
+async def loci_status(
     db: str = "mem-core.db",
 ) -> str:
     """Show memory store statistics.
@@ -164,7 +164,7 @@ async def mem_core_status(
 
 
 @mcp.tool()
-async def mem_core_recall(
+async def loci_recall(
     query: str = "",
     db: str = "mem-core.db",
     provider: str = "config",
@@ -238,7 +238,7 @@ async def mem_core_recall(
 
 
 @mcp.tool()
-async def mem_core_save(
+async def loci_save(
     content: str,
     source_uri: str | None = None,
     db: str = "mem-core.db",
@@ -248,12 +248,12 @@ async def mem_core_save(
     """Ingest a single piece of content into the mem-core memory store.
 
     Wraps the content in a single VerbatimRecord (source_uri defaults
-    to ``"mcp://save"``), chunks it, embeds it, and stores it.
+    to ``"loci://save"``), chunks it, embeds it, and stores it.
     Returns all memory ids (newline-joined), one per chunk.
 
     Args:
         content: The text content to save.
-        source_uri: Provenance URI (default ``"mcp://save"``).
+        source_uri: Provenance URI (default ``"loci://save"``).
         db: Path to the SQLite database file (default: "mem-core.db").
         provider: Embedding provider — "config" (real ST) or "fake"
             (offline deterministic).
@@ -268,7 +268,7 @@ async def mem_core_save(
         if not content.strip():
             return "error: empty content"
 
-        source_uri = source_uri or "mcp://save"
+        source_uri = source_uri or "loci://save"
         provider_instance = build_provider(provider)
         dim = await provider_instance.dim()
         store, vec_idx, lex_idx = await _cache_build_store_async(db, dim)
@@ -277,7 +277,7 @@ async def mem_core_save(
             # Memory id is deterministic; a single content block
             # produces one chunk → one memory id.
             record = VerbatimRecord(
-                id="mcp:save:0",
+                id="loci:save:0",
                 content=content,
                 provenance=Provenance(
                     source_uri=source_uri, span=None, observed_at=None
@@ -396,7 +396,7 @@ def _format_history(history: SupersedesHistory, config: RetrievalConfig) -> str:
 
 
 @mcp.tool()
-async def mem_core_fetch(
+async def loci_fetch(
     memory_id: str,
     db: str = "mem-core.db",
     history: bool = False,

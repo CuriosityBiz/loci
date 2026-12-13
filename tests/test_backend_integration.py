@@ -17,10 +17,10 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
-
 from mem_core import config
 from mem_core.config import load_settings
-from mem_core_mcp.server import mcp
+
+from loci.server import mcp
 
 
 @pytest.fixture(params=["sqlite_vec", "lancedb"])
@@ -75,16 +75,16 @@ def test_mcp_discovery_save_recall_fetch_and_duplicate(
     tmp_path: Path, configured_backend: str
 ) -> None:
     """The real MCP client completes setup and memory round trips on both DBs."""
-    db = str(tmp_path / "mcp.db")
+    db = str(tmp_path / "loci.db")
     original = "Verbatim memory: the lighthouse is violet. Café 東京."
 
     async def check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             assert {tool.name for tool in await client.list_tools()} == {
-                "mem_core_save",
-                "mem_core_recall",
-                "mem_core_fetch",
-                "mem_core_status",
+                "loci_save",
+                "loci_recall",
+                "loci_fetch",
+                "loci_status",
             }
             args = {
                 "content": original,
@@ -92,14 +92,14 @@ def test_mcp_discovery_save_recall_fetch_and_duplicate(
                 "provider": "fake",
                 "project": "alpha",
             }
-            saved = await client.call_tool("mem_core_save", args)
+            saved = await client.call_tool("loci_save", args)
             assert saved.is_error is False
             memory_id = saved.content[0].text.strip()
             assert len(memory_id) == 64, saved.content
-            repeated = await client.call_tool("mem_core_save", args)
+            repeated = await client.call_tool("loci_save", args)
             assert repeated.content[0].text.strip() == memory_id
             recalled = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "lighthouse",
                     "db": db,
@@ -110,14 +110,14 @@ def test_mcp_discovery_save_recall_fetch_and_duplicate(
             assert recalled.is_error is False
             assert memory_id in recalled.content[0].text
             fetched = await client.call_tool(
-                "mem_core_fetch", {"memory_id": memory_id, "db": db}
+                "loci_fetch", {"memory_id": memory_id, "db": db}
             )
             assert fetched.is_error is False
             assert fetched.content[0].text == original
-            status = await client.call_tool("mem_core_status", {"db": db})
+            status = await client.call_tool("loci_status", {"db": db})
             assert "memories: 1" in status.content[0].text
             excluded = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "lighthouse",
                     "db": db,
@@ -137,15 +137,15 @@ def test_mcp_errors_remain_actionable(tmp_path: Path, configured_backend: str) -
     async def check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             invalid = await client.call_tool(
-                "mem_core_save", {"content": "one", "db": db, "provider": "invalid"}
+                "loci_save", {"content": "one", "db": db, "provider": "invalid"}
             )
             assert "Unknown provider" in invalid.content[0].text
             missing = await client.call_tool(
-                "mem_core_fetch", {"memory_id": "missing", "db": db}
+                "loci_fetch", {"memory_id": "missing", "db": db}
             )
             assert "unknown memory id" in missing.content[0].text
             blank = await client.call_tool(
-                "mem_core_recall", {"query": " ", "db": db, "provider": "fake"}
+                "loci_recall", {"query": " ", "db": db, "provider": "fake"}
             )
             assert blank.content[0].text == "No query provided"
 

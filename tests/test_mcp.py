@@ -1,13 +1,13 @@
 """Tests for the mem-core MCP server.
 
 In-process fastmcp Client over FastMCPTransport — exercises the four
-tools: mem_core_status, mem_core_recall, mem_core_save, mem_core_fetch.
+tools: loci_status, loci_recall, loci_save, loci_fetch.
 
 Verifies:
 * Exactly 4 tools registered.
-* mem_core_status on a tmp db returns counts.
-* mem_core_save → mem_core_recall round-trip (fake provider).
-* mem_core_fetch round-trip (save → fetch returns verbatim content).
+* loci_status on a tmp db returns counts.
+* loci_save → loci_recall round-trip (fake provider).
+* loci_fetch round-trip (save → fetch returns verbatim content).
 * Graceful error responses (nonexistent db → "error: ..." string).
 * No real model download (fake provider always in tests).
 """
@@ -26,7 +26,7 @@ from mem_core.config import get_settings
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Memory
 
-from mem_core_mcp.server import build_provider, build_store, mcp
+from loci.server import build_provider, build_store, mcp
 
 # ---------------------------------------------------------------------------
 # Fixture: tmp_path for database files
@@ -52,24 +52,24 @@ def test_list_tools_exactly_four(tmp_db: Path) -> None:
             tools = await client.list_tools()
             tool_names = {t.name for t in tools}
             assert tool_names == {
-                "mem_core_status",
-                "mem_core_recall",
-                "mem_core_save",
-                "mem_core_fetch",
+                "loci_status",
+                "loci_recall",
+                "loci_save",
+                "loci_fetch",
             }
 
     asyncio.run(_check())
 
 
 def test_fetch_round_trip(tmp_db: Path) -> None:
-    """mem_core_save then mem_core_fetch: returns verbatim content."""
+    """loci_save then loci_fetch: returns verbatim content."""
 
     async def _check() -> None:
         save_content = "How do I authenticate with the API?"
         async with Client(FastMCPTransport(mcp)) as client:
             # Save
             save_result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": save_content,
                     "db": str(tmp_db),
@@ -88,7 +88,7 @@ def test_fetch_round_trip(tmp_db: Path) -> None:
 
             # Fetch
             fetch_result = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": saved_id, "db": str(tmp_db)},
             )
             assert fetch_result.is_error is False
@@ -99,14 +99,14 @@ def test_fetch_round_trip(tmp_db: Path) -> None:
 
 
 def test_fetch_via_recall_chain(tmp_db: Path) -> None:
-    """mem_core_save → mem_core_recall → parse id → mem_core_fetch: verbatim content."""
+    """loci_save → loci_recall → parse id → loci_fetch: verbatim content."""
 
     async def _check() -> None:
         original = "You need to use an API key in the Authorization header."
         async with Client(FastMCPTransport(mcp)) as client:
             # Save
             save_result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": original,
                     "db": str(tmp_db),
@@ -118,7 +118,7 @@ def test_fetch_via_recall_chain(tmp_db: Path) -> None:
 
             # Recall
             recall_result = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "authorization",
                     "db": str(tmp_db),
@@ -136,7 +136,7 @@ def test_fetch_via_recall_chain(tmp_db: Path) -> None:
 
             # Fetch
             fetch_result = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": mem_id, "db": str(tmp_db)},
             )
             assert fetch_result.is_error is False
@@ -147,12 +147,12 @@ def test_fetch_via_recall_chain(tmp_db: Path) -> None:
 
 
 def test_fetch_unknown_id(tmp_db: Path) -> None:
-    """mem_core_fetch with unknown memory_id returns an error string."""
+    """loci_fetch with unknown memory_id returns an error string."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": "nonexistent-id-12345", "db": str(tmp_db)},
             )
             assert result.is_error is False
@@ -163,7 +163,7 @@ def test_fetch_unknown_id(tmp_db: Path) -> None:
 
 
 def test_fetch_truncation(tmp_db: Path) -> None:
-    """mem_core_fetch truncates content when fetch_max_chars is set."""
+    """loci_fetch truncates content when fetch_max_chars is set."""
     # Build long content exceeding 2048 chars.
     long_content = "A" * 3000
 
@@ -171,7 +171,7 @@ def test_fetch_truncation(tmp_db: Path) -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             # Save long content
             save_result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": long_content,
                     "db": str(tmp_db),
@@ -190,7 +190,7 @@ def test_fetch_truncation(tmp_db: Path) -> None:
 
             # Fetch with fetch_max_chars=2048 (from settings.yaml default)
             fetch_result = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": saved_id, "db": str(tmp_db)},
             )
             assert fetch_result.is_error is False
@@ -207,14 +207,14 @@ def test_fetch_truncation(tmp_db: Path) -> None:
 def test_fetch_no_truncation_when_none(
     tmp_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """mem_core_fetch returns full content when fetch_max_chars is None."""
+    """loci_fetch returns full content when fetch_max_chars is None."""
     long_content = "B" * 3000
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             # Save
             save_result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": long_content,
                     "db": str(tmp_db),
@@ -233,7 +233,7 @@ def test_fetch_no_truncation_when_none(
 
             # Fetch with fetch_max_chars=None → full content
             fetch_result = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": saved_id, "db": str(tmp_db)},
             )
             assert fetch_result.is_error is False
@@ -257,19 +257,19 @@ def test_fetch_no_truncation_when_none(
         default_topic=get_settings().default_topic,
     )
 
-    monkeypatch.setattr("mem_core_mcp.server.get_settings", lambda: fake_settings)
+    monkeypatch.setattr("loci.server.get_settings", lambda: fake_settings)
     asyncio.run(_check())
 
 
 def test_fetch_db_param(tmp_db: Path) -> None:
-    """mem_core_fetch against a custom db path works."""
+    """loci_fetch against a custom db path works."""
     save_content = "Custom db test content"
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             # Save to custom db
             save_result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": save_content,
                     "db": str(tmp_db),
@@ -288,7 +288,7 @@ def test_fetch_db_param(tmp_db: Path) -> None:
 
             # Fetch from the same custom db
             fetch_result = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": saved_id, "db": str(tmp_db)},
             )
             assert fetch_result.is_error is False
@@ -299,16 +299,16 @@ def test_fetch_db_param(tmp_db: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# mem_core_status
+# loci_status
 # ---------------------------------------------------------------------------
 
 
 def test_status_new_db(tmp_db: Path) -> None:
-    """mem_core_status on a fresh db reports zero counts."""
+    """loci_status on a fresh db reports zero counts."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
-            result = await client.call_tool("mem_core_status", {"db": str(tmp_db)})
+            result = await client.call_tool("loci_status", {"db": str(tmp_db)})
             assert result.is_error is False
             # Parse the text content
             text = result.content[0].text
@@ -322,14 +322,14 @@ def test_status_new_db(tmp_db: Path) -> None:
 
 
 def test_status_after_ingest(tmp_db: Path) -> None:
-    """mem_core_status after mem_core_save shows the saved memory."""
+    """loci_status after loci_save shows the saved memory."""
 
     async def _check() -> None:
         save_input = "How do I authenticate with the API?"
         async with Client(FastMCPTransport(mcp)) as client:
             # Save content
             save_result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": save_input,
                     "db": str(tmp_db),
@@ -342,9 +342,7 @@ def test_status_after_ingest(tmp_db: Path) -> None:
             assert len(saved_ids) >= 1
 
             # Status should show at least 1 memory
-            status_result = await client.call_tool(
-                "mem_core_status", {"db": str(tmp_db)}
-            )
+            status_result = await client.call_tool("loci_status", {"db": str(tmp_db)})
             assert status_result.is_error is False
             status_text = status_result.content[0].text
             mem_line = next(
@@ -359,17 +357,17 @@ def test_status_after_ingest(tmp_db: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# mem_core_recall
+# loci_recall
 # ---------------------------------------------------------------------------
 
 
 def test_recall_no_query(tmp_db: Path) -> None:
-    """mem_core_recall with empty query returns 'No query provided'."""
+    """loci_recall with empty query returns 'No query provided'."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {"query": "", "db": str(tmp_db), "provider": "fake"},
             )
             assert result.is_error is False
@@ -380,12 +378,12 @@ def test_recall_no_query(tmp_db: Path) -> None:
 
 
 def test_recall_no_hits(tmp_db: Path) -> None:
-    """mem_core_recall on empty db returns 'No hits'."""
+    """loci_recall on empty db returns 'No hits'."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {"query": "hello", "db": str(tmp_db), "provider": "fake"},
             )
             assert result.is_error is False
@@ -396,14 +394,14 @@ def test_recall_no_hits(tmp_db: Path) -> None:
 
 
 def test_recall_round_trip(tmp_db: Path) -> None:
-    """mem_core_save then mem_core_recall: the saved content appears in results."""
+    """loci_save then loci_recall: the saved content appears in results."""
 
     async def _check() -> None:
         save_content = "You need to use an API key in the Authorization header."
         async with Client(FastMCPTransport(mcp)) as client:
             # Save
             save_result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": save_content,
                     "db": str(tmp_db),
@@ -422,7 +420,7 @@ def test_recall_round_trip(tmp_db: Path) -> None:
 
             # Recall
             recall_result = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "authorization",
                     "db": str(tmp_db),
@@ -446,7 +444,7 @@ def test_recall_round_trip(tmp_db: Path) -> None:
 
 
 def test_recall_nonexistent_db(tmp_db: Path) -> None:
-    """mem_core_recall on a nonexistent db creates it and returns 'No hits'.
+    """loci_recall on a nonexistent db creates it and returns 'No hits'.
 
     RelationalStore constructor creates the file and applies migrations,
     so a missing db is not an error — it's just empty.
@@ -455,7 +453,7 @@ def test_recall_nonexistent_db(tmp_db: Path) -> None:
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "hello",
                     "db": str(tmp_db.parent / "nonexistent.db"),
@@ -471,12 +469,12 @@ def test_recall_nonexistent_db(tmp_db: Path) -> None:
 
 
 def test_save_nonexistent_db(tmp_db: Path) -> None:
-    """mem_core_save on a nonexistent db dir returns 'error: ...' string."""
+    """loci_save on a nonexistent db dir returns 'error: ...' string."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": "hello world",
                     "db": str(tmp_db.parent / "no_dir" / "db.sqlite"),
@@ -492,12 +490,12 @@ def test_save_nonexistent_db(tmp_db: Path) -> None:
 
 
 def test_save_empty_content(tmp_db: Path) -> None:
-    """mem_core_save with empty content returns 'error: empty content'."""
+    """loci_save with empty content returns 'error: empty content'."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": "",
                     "db": str(tmp_db),
@@ -519,7 +517,7 @@ def test_save_empty_content(tmp_db: Path) -> None:
 def test_tool_default_params(tmp_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Tools accept their default params (db="mem-core.db", provider="config").
 
-    mem_core_status with no db param defaults to "mem-core.db" (creates it
+    loci_status with no db param defaults to "mem-core.db" (creates it
     if absent and returns zero counts — graceful).
     """
     # Isolate default mem-core.db creation to tmp_path so it never
@@ -528,10 +526,10 @@ def test_tool_default_params(tmp_db: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
-            # mem_core_status with no params — defaults to mem-core.db
-            result = await client.call_tool("mem_core_status", {})
+            # loci_status with no params — defaults to mem-core.db
+            result = await client.call_tool("loci_status", {})
             assert result.is_error is False
-            # mem_core_status creates the db if it doesn't exist
+            # loci_status creates the db if it doesn't exist
             text = result.content[0].text
             assert "memories: 0" in text
             assert "RelationalStore" in text
@@ -545,12 +543,12 @@ def test_tool_default_params(tmp_db: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_recall_invalid_provider(tmp_db: Path) -> None:
-    """mem_core_recall with an unknown provider returns a keyed error."""
+    """loci_recall with an unknown provider returns a keyed error."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {"query": "hello", "db": str(tmp_db), "provider": "bogus"},
             )
             text = result.content[0].text
@@ -561,12 +559,12 @@ def test_recall_invalid_provider(tmp_db: Path) -> None:
 
 
 def test_save_invalid_provider(tmp_db: Path) -> None:
-    """mem_core_save with an unknown provider returns a keyed error."""
+    """loci_save with an unknown provider returns a keyed error."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": "hello",
                     "db": str(tmp_db),
@@ -586,9 +584,9 @@ def test_save_invalid_provider(tmp_db: Path) -> None:
 
 
 def test_recall_unscoped_default(tmp_db: Path) -> None:
-    """mem_core_recall default (project="") searches all projects (regression guard).
+    """loci_recall default (project="") searches all projects (regression guard).
 
-    Saves memories in two projects (alpha, beta). Calling mem_core_recall
+    Saves memories in two projects (alpha, beta). Calling loci_recall
     WITHOUT a project arg hits the "alpha" memory via unscoped default.
     Calling with explicit project="beta" excludes the alpha memory.
     """
@@ -597,7 +595,7 @@ def test_recall_unscoped_default(tmp_db: Path) -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             # Save memory in project "alpha"
             save_alpha = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": "Alpha-only secret: the password is foobar.",
                     "db": str(tmp_db),
@@ -615,7 +613,7 @@ def test_recall_unscoped_default(tmp_db: Path) -> None:
 
             # Save memory in project "beta"
             save_beta = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": "Beta-only secret: the password is bazqux.",
                     "db": str(tmp_db),
@@ -633,7 +631,7 @@ def test_recall_unscoped_default(tmp_db: Path) -> None:
 
             # Recall WITHOUT project arg → unscoped default → should hit BOTH
             recall_unscoped = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "password",
                     "db": str(tmp_db),
@@ -651,7 +649,7 @@ def test_recall_unscoped_default(tmp_db: Path) -> None:
 
             # Recall with explicit project="beta" → should NOT hit alpha
             recall_beta = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "password",
                     "db": str(tmp_db),
@@ -678,7 +676,7 @@ def test_recall_unscoped_default(tmp_db: Path) -> None:
 
 
 def test_recall_as_of(tmp_db: Path) -> None:
-    """mem_core_recall with as_of reaches the recall port: the temporal
+    """loci_recall with as_of reaches the recall port: the temporal
     predicate is present in the output and filtering applies."""
 
     async def _check() -> None:
@@ -686,7 +684,7 @@ def test_recall_as_of(tmp_db: Path) -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             # Save
             save_result = await client.call_tool(
-                "mem_core_save",
+                "loci_save",
                 {
                     "content": content,
                     "db": str(tmp_db),
@@ -711,7 +709,7 @@ def test_recall_as_of(tmp_db: Path) -> None:
 
             # Recall with as_of inside the window → hit + predicate line.
             inside = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "authorization",
                     "db": str(tmp_db),
@@ -728,7 +726,7 @@ def test_recall_as_of(tmp_db: Path) -> None:
 
             # Recall with as_of outside the window → filtered out.
             outside = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "authorization",
                     "db": str(tmp_db),
@@ -744,7 +742,7 @@ def test_recall_as_of(tmp_db: Path) -> None:
 
             # No temporal args → memory still recalls (no behavior change).
             plain = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {
                     "query": "authorization",
                     "db": str(tmp_db),
@@ -810,13 +808,13 @@ def test_history_recovers_original_outside_both_shortlists(tmp_db: Path) -> None
 
         async with Client(FastMCPTransport(mcp)) as client:
             recall = await client.call_tool(
-                "mem_core_recall",
+                "loci_recall",
                 {"query": query, "db": str(tmp_db), "provider": "fake", "k": 1},
             )
             assert "1. newer score=" in recall.content[0].text
             assert "original" not in recall.content[0].text
             fetch = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": "newer", "db": str(tmp_db), "history": True},
             )
             anchor, original = fetch.content[0].text.split("\n\n")
@@ -874,7 +872,7 @@ def test_history_cycle_dangling_and_chronological_order(tmp_db: Path) -> None:
 
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": "anchor", "db": str(tmp_db), "history": True},
             )
             output = result.content[0].text
@@ -900,7 +898,7 @@ def test_history_cycle_dangling_and_chronological_order(tmp_db: Path) -> None:
             )
             assert "x" * 2049 not in output
             missing = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": "missing", "db": str(tmp_db), "history": True},
             )
             assert missing.content[0].text == "error: unknown memory id: missing"
@@ -925,7 +923,7 @@ def test_history_budget_includes_anchor_and_markers(
             )
         }
     )
-    monkeypatch.setattr("mem_core_mcp.server.get_settings", lambda: settings)
+    monkeypatch.setattr("loci.server.get_settings", lambda: settings)
 
     async def check() -> None:
         with closing(RelationalStore(str(tmp_db))) as store:
@@ -964,7 +962,7 @@ def test_history_budget_includes_anchor_and_markers(
 
         async with Client(FastMCPTransport(mcp)) as client:
             result = await client.call_tool(
-                "mem_core_fetch",
+                "loci_fetch",
                 {"memory_id": "anchor", "db": str(tmp_db), "history": True},
             )
             output = result.content[0].text
@@ -995,7 +993,7 @@ def test_cache_eviction_order_lru(tmp_path: Path) -> None:
     """
 
     async def _check() -> None:
-        from mem_core_mcp.server import (
+        from loci.server import (
             _cache_build_store_async,
             _store_cache,
             cache_clear,
