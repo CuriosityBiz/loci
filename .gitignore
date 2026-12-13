@@ -1,0 +1,14 @@
+mem-core.db
+*.db
+__pycache__/
+
+# Virtual env
+.venv/
+
+# Tooling caches
+.ruff_cache/
+.pytest_cache/
+
+# IDE
+.vscode/
+.idea/
