@@ -35,7 +35,7 @@ exclude = ["*.md"]
 select = ["E", "F", "I", "N", "W", "UP", "RUF"]
 
 [tool.uv.sources]
-mem-core = { path = "../tantu" }
+mem-core = { path = "../mem-core" }
 
 [build-system]
 requires = ["hatchling"]
