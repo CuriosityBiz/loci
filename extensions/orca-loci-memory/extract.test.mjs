@@ -1,0 +1,409 @@
+// extract.test.mjs — the pure logic of orca-loci-memory under the Node test runner.
+//
+// Plan 2026-12-22 §4.4: the JSON parsing of the extractor output, the
+// validation steps 2-3, the near-duplicate rule of §5.5, the compaction
+// harvest, the transcript slice, the queue files and the flush. Run:
+// node --test extensions/orca-loci-memory/extract.test.mjs
+// extract.ts is erasable TypeScript only, so Node 22.18+ loads it directly.
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import {
+  acquireLock,
+  appendQueueLine,
+  asCorrectionText,
+  buildTranscriptSlice,
+  countTextMessages,
+  differsInNumberDateOrNegation,
+  flushQueue,
+  harvestCompactionItems,
+  isCorrectionText,
+  isMemoryIdList,
+  nearDupDecision,
+  parseExtractJson,
+  projectSlug,
+  repeatsKnownText,
+  readQueue,
+  releaseLock,
+  validateItems,
+  validateAndEnqueue,
+  passesSecretGate,
+} from "./extract.ts";
+
+const ITEM = (over = {}) => ({
+  type: "decision",
+  text: `[decision] The deploy retry count for the loci server is 3 attempts.`,
+  project: "loci",
+  evidence: "server.py",
+  ...over,
+});
+
+// -- JSON parsing (validation step 1) ------------------------------------------
+
+test("parseExtractJson reads a bare array", () => {
+  const out = parseExtractJson('[{"type":"decision","text":"x"}]');
+  assert.deepEqual(out, [{ type: "decision", text: "x" }]);
+  assert.deepEqual(parseExtractJson("[]"), []);
+});
+
+test("parseExtractJson finds the array inside prose and code fences", () => {
+  const out = parseExtractJson(
+    'Sure, here is the extraction:\n```json\n[{"type":"ops-fact","text":"y"}]\n```\nHope that helps.',
+  );
+  assert.deepEqual(out, [{ type: "ops-fact", text: "y" }]);
+});
+
+test("parseExtractJson survives brackets and escapes inside strings", () => {
+  const out = parseExtractJson(
+    'prefix [note] then [{"type":"decision","text":"we said \\"go [now]\\" and } not {"}] done',
+  );
+  assert.equal(out.length, 1);
+  assert.equal(out[0].text, 'we said "go [now]" and } not {');
+});
+
+test("parseExtractJson scans past a balanced block that is not the array", () => {
+  const out = parseExtractJson('the list [a, b] is wrong; the real one is [{"type":"how-to","text":"z"}]');
+  assert.deepEqual(out, [{ type: "how-to", text: "z" }]);
+});
+
+test("parseExtractJson returns null when no array is present or valid", () => {
+  assert.equal(parseExtractJson("no array here"), null);
+  assert.equal(parseExtractJson('{"type":"decision"}'), null);
+  assert.equal(parseExtractJson('[{"type":'), null); // unbalanced to the end
+  assert.equal(parseExtractJson("[not json]"), null);
+  assert.equal(parseExtractJson(undefined), null);
+});
+
+// -- validation steps 2-3 --------------------------------------------------------
+
+test("validateItems keeps known types, caps, and prefixes the type tag", () => {
+  const items = validateItems(
+    [
+      { type: "decision", text: "The deploy retry count for the loci server is 3 attempts." },
+      { type: "made-up-type", text: "An unknown type is dropped entirely from the batch." },
+      { type: "ops-fact", text: "short" }, // below 40 characters
+    ],
+    8,
+  );
+  assert.equal(items.length, 1);
+  assert.match(items[0].text, /^\[decision\] /);
+});
+
+test("validateItems caps the survivors at maxItems", () => {
+  const raw = Array.from({ length: 12 }, (_, i) => ({
+    type: "ops-fact",
+    text: `The server ${i} listens on a port number that differs per item.`,
+  }));
+  assert.equal(validateItems(raw, 5).length, 5);
+});
+
+test("validateItems drops rule restatements and mentions of the prompt", () => {
+  const items = validateItems(
+    [
+      { type: "decision", text: "Never save secrets or credentials, and keep each save self-contained." },
+      { type: "decision", text: "The extractor prompt asks for a json array of at most eight objects." },
+      ITEM(),
+    ],
+    8,
+  );
+  assert.equal(items.length, 1);
+});
+
+test("repeatsKnownText needs two shared three-word runs with a known text", () => {
+  const rule = "The memory store rejects credentials at write time and never accepts them.";
+  assert.equal(repeatsKnownText("We confirmed the memory store rejects credentials at write time.", [rule]), true);
+  assert.equal(repeatsKnownText("The deploy retry count for the loci server is 3 attempts.", [rule]), false);
+  assert.equal(repeatsKnownText("anything", []), false);
+});
+
+// -- validation step 4: the secret gate ------------------------------------------
+
+test("passesSecretGate rejects a secret in the text or the evidence", () => {
+  assert.equal(passesSecretGate(ITEM({ text: "[decision] the key sk-E2EFAKEKEY0123456789 is the sandbox key" })), false);
+  assert.equal(passesSecretGate(ITEM({ evidence: "postgres://deploy:secretpw@db/loci" })), false);
+  assert.equal(passesSecretGate(ITEM()), true);
+});
+
+// -- validation step 5: the near-duplicate rule (§5.5) ----------------------------
+
+const hit = (over = {}) => ({
+  memoryId: "a".repeat(64),
+  score: "0.91",
+  cos: "0.9494",
+  topic: "uncategorized",
+  project: "loci",
+  createdAt: "2026-12-22T00:00:00+00:00",
+  excerpt: "[decision] The deploy retry count for the loci server is 3 attempts.",
+  ...over,
+});
+
+test("nearDupDecision saves when there is no hit or the cosine is below the threshold", () => {
+  assert.deepEqual(nearDupDecision(ITEM().text, [], 0.9), { action: "save" });
+  assert.equal(nearDupDecision(ITEM().text, [hit({ cos: "0.5" })], 0.9).action, "save");
+  assert.equal(nearDupDecision(ITEM().text, [hit({ cos: "-" })], 0.9).action, "save"); // lexical-only
+  assert.equal(nearDupDecision(ITEM().text, [hit({ cos: "" })], 0.9).action, "save"); // pre-LC.1
+});
+
+test("nearDupDecision drops a near-duplicate and names the existing id", () => {
+  const decision = nearDupDecision(ITEM().text, [hit()], 0.9);
+  assert.deepEqual(decision, { action: "drop", existingId: "a".repeat(64) });
+});
+
+test("nearDupDecision saves a correction when the item says so or differs materially", () => {
+  assert.equal(nearDupDecision("[decision] Corrects earlier note: the retry count is 5.", [hit()], 0.9).action, "correction");
+  assert.equal(nearDupDecision("[decision] The deploy retry count for the loci server is 5 attempts.", [hit()], 0.9).action, "correction");
+  assert.equal(nearDupDecision("[decision] The deploy retry count for the loci server is 3 attempts, not 5.", [hit()], 0.9).action, "correction");
+});
+
+test("asCorrectionText prepends after the type tag and never double-prepends", () => {
+  assert.equal(
+    asCorrectionText("[decision] The deploy retry count for the loci server is 5 attempts."),
+    "[decision] Corrects earlier note: The deploy retry count for the loci server is 5 attempts.",
+  );
+  assert.equal(asCorrectionText("Corrects earlier note: x"), "Corrects earlier note: x");
+  assert.equal(asCorrectionText("plain text without a tag"), "Corrects earlier note: plain text without a tag");
+  assert.equal(isCorrectionText("[decision] Corrects earlier note: x"), true);
+  assert.equal(isCorrectionText("[decision] x"), false);
+});
+
+test("differsInNumberDateOrNegation reads numbers, dates and negations", () => {
+  assert.equal(differsInNumberDateOrNegation("count is 3", "count is 5"), true);
+  assert.equal(differsInNumberDateOrNegation("on 2026-12-22 we decided", "on 2026-12-23 we decided"), true);
+  assert.equal(differsInNumberDateOrNegation("we will use it", "we will not use it"), true);
+  assert.equal(differsInNumberDateOrNegation("count is 3", "count is 3"), false);
+});
+
+// -- the compaction harvest (§4.2) -------------------------------------------------
+
+test("harvestCompactionItems reads the durable sections only", () => {
+  const summary = [
+    "# Session summary",
+    "## Key Decisions",
+    "- **Use Lemonade for extraction**: it keeps the transcript local",
+    "- short",
+    "## Constraints & Preferences",
+    "- **No cloud briefings**: the owner asked for local-only content",
+    "## Critical Context",
+    "- The loci server runs from ~/.local/share/loci",
+    "## Other",
+    "- **Something**: outside the durable sections and ignored",
+  ].join("\n");
+  const items = harvestCompactionItems(summary);
+  assert.deepEqual(
+    items.map((item) => item.type),
+    ["decision", "preference", "ops-fact"],
+  );
+  assert.equal(items[0].text, "Use Lemonade for extraction: it keeps the transcript local");
+  assert.deepEqual(harvestCompactionItems(""), []);
+});
+
+// -- the transcript slice (§4.4 input) ----------------------------------------------
+
+const msg = (role, text) => ({ type: "message", message: { role, content: [{ type: "text", text }] } });
+
+test("buildTranscriptSlice keeps user and assistant text, truncates, and can drop tools", () => {
+  const entries = [
+    msg("user", "u".repeat(3000)),
+    { type: "message", message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "t".repeat(900) }] } },
+    msg("assistant", "a short answer"),
+  ];
+  const without = buildTranscriptSlice(entries, { includeTools: false, maxChars: 24000 });
+  assert.equal(without.includes("tool bash:"), false);
+  assert.match(without, /^user: u+/);
+  assert.ok(without.split("\n")[0].length <= "user: ".length + 2000);
+  const withTools = buildTranscriptSlice(entries, { includeTools: true, maxChars: 24000 });
+  assert.ok(withTools.includes("tool bash: "));
+});
+
+test("buildTranscriptSlice drops the oldest assistant text first under the cap", () => {
+  const entries = [
+    msg("user", "u1"),
+    msg("assistant", "a".repeat(100)),
+    msg("assistant", "b".repeat(100)),
+  ];
+  const slice = buildTranscriptSlice(entries, { includeTools: false, maxChars: 50 });
+  assert.equal(slice, "user: u1");
+});
+
+test("countTextMessages counts user and assistant text only", () => {
+  const entries = [
+    msg("user", "hi"),
+    msg("assistant", "hello"),
+    { type: "message", message: { role: "toolResult", content: [{ type: "text", text: "x" }] } },
+    msg("user", "   "),
+    { type: "custom", customType: "loci-memory-brief" },
+  ];
+  assert.equal(countTextMessages(entries), 2);
+});
+
+// -- the queue files (step 6 + flush) ------------------------------------------------
+
+const fakeClient = (replies) => ({
+  isReady: () => true,
+  async callTool() {
+    return replies.length > 0 ? replies.shift() : { text: "error: out of replies", isError: true };
+  },
+});
+
+const queuedLine = (over = {}) => ({
+  ts: "2026-12-22T00:00:00.000Z",
+  session: "sess-1",
+  project: "loci",
+  type: "decision",
+  text: "[decision] The deploy retry count for the loci server is 3 attempts.",
+  source_uri: "loci:///pi/loci/decision",
+  attempts: 0,
+  extractor: "Lemonade/Qwen4-35B-A3B-UD-Q6_K_XL-Loom",
+  ...over,
+});
+
+test("appendQueueLine and readQueue round-trip and skip unparsable lines", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  appendQueueLine(dir, queuedLine());
+  appendQueueLine(dir, queuedLine({ text: "[ops-fact] second line" }));
+  writeFileSync(join(dir, "pending.jsonl"), readFileSync(join(dir, "pending.jsonl"), "utf8") + "not json\n");
+  const lines = readQueue(dir);
+  assert.equal(lines.length, 2);
+  assert.equal(lines[1].text, "[ops-fact] second line");
+  assert.deepEqual(readQueue(join(dir, "missing")), []);
+});
+
+test("flushQueue saves a line, records it in saved.jsonl, and keeps erroring lines", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  appendQueueLine(dir, queuedLine());
+  appendQueueLine(dir, queuedLine({ text: "[ops-fact] will error first" }));
+  const client = fakeClient([
+    { text: `${"b".repeat(64)}\n`, isError: false },
+    { text: "error: embedding unavailable", isError: true },
+  ]);
+  const result = await flushQueue(client, dir, {});
+  assert.deepEqual(result.saved, ["b".repeat(64)]);
+  assert.equal(result.kept, 1);
+  const saved = JSON.parse(readFileSync(join(dir, "saved.jsonl"), "utf8"));
+  assert.equal(saved.id, "b".repeat(64));
+  assert.equal(saved.extractor, "Lemonade/Qwen4-35B-A3B-UD-Q6_K_XL-Loom");
+  const pending = readQueue(dir);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].attempts, 1);
+});
+
+test("flushQueue moves a line to failed.jsonl after three attempts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  appendQueueLine(dir, queuedLine());
+  const client = fakeClient([
+    { text: "error: down", isError: true },
+    { text: "error: down", isError: true },
+    { text: "error: down", isError: true },
+  ]);
+  await flushQueue(client, dir, {});
+  await flushQueue(client, dir, {});
+  const result = await flushQueue(client, dir, {});
+  assert.equal(result.failed, 1);
+  assert.deepEqual(readQueue(dir), []);
+  const failed = JSON.parse(readFileSync(join(dir, "failed.jsonl"), "utf8"));
+  assert.equal(failed.attempts, 3);
+});
+
+test("flushQueue honours its deadline and leaves the rest queued", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  for (let i = 0; i < 3; i++) appendQueueLine(dir, queuedLine({ text: `[ops-fact] line ${i}` }));
+  const result = await flushQueue(fakeClient([]), dir, { deadlineMs: -1 });
+  assert.deepEqual(result.saved, []);
+  assert.equal(result.kept, 3);
+  assert.equal(readQueue(dir).length, 3);
+});
+
+test("isMemoryIdList accepts hex ids and rejects prose", () => {
+  assert.equal(isMemoryIdList(`${"a".repeat(64)}\n${"b".repeat(16)}`), true);
+  assert.equal(isMemoryIdList("error: nope"), false);
+  assert.equal(isMemoryIdList(""), false);
+});
+
+// -- the machine-wide lock (§4.4) ------------------------------------------------------
+
+test("acquireLock takes the lock, refuses while a live holder keeps it, and releases", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  assert.equal(acquireLock(dir), true);
+  assert.equal(acquireLock(dir), false); // this process still holds it
+  releaseLock(dir);
+  assert.equal(acquireLock(dir), true);
+  releaseLock(dir);
+});
+
+test("acquireLock takes over a lock whose holder is gone or stale", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  writeFileSync(join(dir, "extract.lock"), JSON.stringify({ pid: 999999999, time: new Date().toISOString() }));
+  assert.equal(acquireLock(dir), true); // the pid is gone
+  releaseLock(dir);
+  writeFileSync(join(dir, "extract.lock"), JSON.stringify({ pid: process.pid, time: new Date().toISOString() }));
+  const past = new Date(Date.now() - 20 * 60 * 1000);
+  utimesSync(join(dir, "extract.lock"), past, past);
+  assert.equal(acquireLock(dir), true); // older than 15 minutes
+  releaseLock(dir);
+});
+
+// -- the shared pipeline (steps 4-6) ----------------------------------------------------
+
+test("validateAndEnqueue queues survivors with the §3.5 source_uri and drops secrets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const result = await validateAndEnqueue(
+    [
+      ITEM(),
+      ITEM({ text: "[decision] the key sk-E2EFAKEKEY0123456789 is the sandbox key for the store" }),
+    ],
+    {
+      client: null,
+      stateDir: dir,
+      sessionId: "sess-1",
+      project: "loci",
+      extractor: "compaction",
+      threshold: 0.9,
+      maxItems: 8,
+      log: () => {},
+    },
+  );
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.dropped, 1);
+  const line = readQueue(dir)[0];
+  assert.equal(line.source_uri, "loci:///pi/loci/decision");
+  assert.equal(line.project, "loci");
+  assert.equal(line.extractor, "compaction");
+});
+
+test("validateAndEnqueue records a near-duplicate drop through the client", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const client = {
+    isReady: () => true,
+    async callTool(name) {
+      if (name === "loci_recall") {
+        return {
+          text: `1. ${"a".repeat(64)} score=0.95 cos=0.9494 topic=uncategorized project=loci created_at=2026-12-22T00:00:00+00:00\n   [decision] The deploy retry count for the loci server is 3 attempts.`,
+          isError: false,
+        };
+      }
+      return { text: "", isError: true };
+    },
+  };
+  const result = await validateAndEnqueue([ITEM()], {
+    client,
+    stateDir: dir,
+    sessionId: "sess-1",
+    project: "loci",
+    extractor: "Lemonade/Qwen4-35B-A3B-UD-Q6_K_XL-Loom",
+    threshold: 0.9,
+    maxItems: 8,
+    log: () => {},
+  });
+  assert.equal(result.queued.length, 0);
+  assert.equal(result.dropped, 1);
+  assert.deepEqual(readQueue(dir), []);
+});
+
+test("projectSlug lowercases and trims to a path-safe name", () => {
+  assert.equal(projectSlug("Loci Repo!"), "loci-repo");
+  assert.equal(projectSlug("  "), "");
+  assert.equal(projectSlug("a".repeat(80)).length, 64);
+});

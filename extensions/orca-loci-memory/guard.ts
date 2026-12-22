@@ -29,7 +29,7 @@ export const SECRET_PATTERNS: SecretPattern[] = [
     kind: "credential-assignment",
     re: /\b(?:api[_-]?key|apikey|token|password|passwd|secret|access[_-]?key)\s*[=:]\s*["']?[^\s"',;]{6,}/i,
   },
-  { kind: "bearer", re: /\bauthorization:\s*bearer\s+[A-Za-z0-9._~+/=-]{8,}/i },
+  { kind: "bearer", re: /\bauthorization:\s*bearer\s*[A-Za-z0-9._~+/=-]{8,}/i },
   { kind: "url-credentials", re: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/ },
   {
     kind: "jwt",
@@ -65,7 +65,10 @@ export function isHighEntropyToken(token: string): SecretMatch | null {
   if (/[a-z]/.test(core)) classes += 1;
   if (/[A-Z]/.test(core)) classes += 1;
   if (/[0-9]/.test(core)) classes += 1;
-  if (/[^A-Za-z0-9]/.test(core)) classes += 1;
+  // Identifier punctuation (_ - = .) does not count as a character class:
+  // LOCI_MEMORY_EXTRACT_TIMEOUT_S=45 has three classes by a raw count but is
+  // an environment variable, not a secret (the §4.6 fixtures in guard.test.mjs).
+  if (/[^A-Za-z0-9_\-=.]/.test(core)) classes += 1;
   if (classes >= 3) return { kind: "high-entropy", match: core };
   return null;
 }
@@ -77,7 +80,47 @@ export function findSecret(text: string): SecretMatch | null {
     const match = pattern.re.exec(text);
     if (match) return { kind: pattern.kind, match: match[0] };
   }
-  return isHighEntropyToken(text);
+  // The entropy rule reads one token at a time: the whole text when it is a
+  // single token, then each whitespace-delimited word of a sentence.
+  const whole = isHighEntropyToken(text);
+  if (whole) return whole;
+  for (const word of text.split(/\s+/)) {
+    const found = isHighEntropyToken(word);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** One save over this size is blocked: one fact per save (§4.6). */
+export const SAVE_CAP_CHARS = 4000;
+
+export interface SaveGateDecision {
+  block: boolean;
+  reason?: string;
+}
+
+/**
+ * The `tool_call` gate decision for one `mcp__loci__loci_save` call (§4.6):
+ * a secret in the content or in the source_uri blocks with its kind named;
+ * a save over SAVE_CAP_CHARS blocks with the one-fact-per-save reason. The
+ * matcher blocks anything it cannot check (content that is not a string):
+ * gates fail closed when they cannot decide.
+ */
+export function saveGateDecision(text: unknown, sourceUri?: unknown): SaveGateDecision {
+  if (typeof text !== "string") {
+    return { block: true, reason: "loci-memory guard: cannot check the save content; blocked" };
+  }
+  const secret = findSecret(text) ?? (typeof sourceUri === "string" ? findSecret(sourceUri) : null);
+  if (secret) {
+    return { block: true, reason: `loci-memory guard: ${secret.kind} found; remove it and save the rest` };
+  }
+  if (text.length > SAVE_CAP_CHARS) {
+    return {
+      block: true,
+      reason: `loci-memory guard: save is ${text.length} characters; save one fact per call`,
+    };
+  }
+  return { block: false };
 }
 
 /** Replace every secret match with `[redacted:<kind>]`. */

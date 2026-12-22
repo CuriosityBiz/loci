@@ -29,7 +29,7 @@ import {
   validateAndEnqueue,
   type FlushResult,
 } from "./extract.ts";
-import { redact } from "./guard.ts";
+import { redact, saveGateDecision } from "./guard.ts";
 import { LociClient, parseRecallHits, type LociCallResult } from "./loci-client.ts";
 
 export const BRIEF_ENTRY_TYPE = "loci-memory-brief";
@@ -522,6 +522,28 @@ export default function (pi: ExtensionAPI) {
       S.lastError = String(err);
       log(`brief failed ${String(err)}`);
       return undefined;
+    }
+  });
+
+  // -- secret gate on saves (§4.6) ---------------------------------------------
+
+  pi.on("tool_call", async (event) => {
+    try {
+      // LOCI_MEMORY_HOOKS=off disables the whole extension, gate included.
+      if (S.config && S.config.hooks === "off") return undefined;
+      if (event.toolName !== "mcp__loci__loci_save") return undefined;
+      // Calls from codemode scripts arrive here too, with parentToolCallId set.
+      const input = (event.input ?? {}) as Record<string, unknown>;
+      const decision = saveGateDecision(input.content, input.source_uri);
+      if (decision.block) {
+        log(`guard blocked mcp__loci__loci_save: ${decision.reason}`);
+        return { block: true, reason: decision.reason };
+      }
+      return undefined;
+    } catch (err) {
+      // The gate fails closed when it cannot decide (§4.6, extensions.md:425).
+      log(`guard failed closed: ${String(err)}`);
+      return { block: true, reason: "loci-memory guard: cannot check the save; blocked" };
     }
   });
 

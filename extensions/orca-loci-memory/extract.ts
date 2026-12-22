@@ -81,37 +81,42 @@ export interface ExtractItem {
 /**
  * Parse the model output into an array. The model may wrap the array in
  * prose or code fences, so scan for the first balanced `[...]` block that
- * parses as JSON. Returns null when no valid array is found (validation
- * step 1: log and stop, no retry in the same window).
+ * parses as a JSON array; a block that does not parse (or is not an array)
+ * is passed over and the scan continues. Returns null when no valid array is
+ * found (validation step 1: log and stop, no retry in the same window).
  */
 export function parseExtractJson(output: string): ExtractItem[] | null {
   if (typeof output !== "string") return null;
-  const start = output.indexOf("[");
-  if (start < 0) return null;
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = start; i < output.length; i++) {
-    const ch = output[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') inStr = true;
-    else if (ch === "[") depth += 1;
-    else if (ch === "]") {
-      depth -= 1;
-      if (depth === 0) {
-        try {
-          const parsed = JSON.parse(output.slice(start, i + 1));
-          return Array.isArray(parsed) ? (parsed as ExtractItem[]) : null;
-        } catch {
-          return null;
+  for (let start = output.indexOf("["); start >= 0; start = output.indexOf("[", start + 1)) {
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let ended = false;
+    for (let i = start; i < output.length; i++) {
+      const ch = output[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === "[") depth += 1;
+      else if (ch === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          ended = true;
+          try {
+            const parsed = JSON.parse(output.slice(start, i + 1));
+            if (Array.isArray(parsed)) return parsed as ExtractItem[];
+          } catch {
+            // not this block: keep scanning for the next balanced one
+          }
+          break;
         }
       }
     }
+    if (!ended) break; // unbalanced to the end: no candidate left
   }
   return null;
 }
