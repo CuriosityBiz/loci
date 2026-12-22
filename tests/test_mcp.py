@@ -10,6 +10,9 @@ Verifies:
 * loci_fetch round-trip (save → fetch returns verbatim content).
 * Graceful error responses (nonexistent db → "error: ..." string).
 * No real model download (fake provider always in tests).
+* LC.1 recall output shape (plan 2026-12-22 §5.4): header fields
+  score/cos/topic/project/created_at, cosine for vector-leg hits,
+  "cos=-" for lexical-only hits, and the ≤240-char excerpt line.
 """
 
 from __future__ import annotations
@@ -26,7 +29,14 @@ from mem_core.config import get_settings
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Memory
 
-from loci.server import build_provider, build_store, mcp
+from loci.server import (
+    _cosine_from_vector_score,
+    _make_excerpt,
+    _query_tokens,
+    build_provider,
+    build_store,
+    mcp,
+)
 
 # ---------------------------------------------------------------------------
 # Fixture: tmp_path for database files
@@ -1041,5 +1051,251 @@ def test_cache_eviction_order_lru(tmp_path: Path) -> None:
             )
         finally:
             cache_clear()
+
+    asyncio.run(_check())
+
+
+# ---------------------------------------------------------------------------
+# LC.1 — recall output: header fields, cosine, excerpt (plan 2026-12-22 §5.4)
+# ---------------------------------------------------------------------------
+
+_EXPECTED_HEADER_FIELDS = ("score", "cos", "topic", "project", "created_at")
+
+
+def _parse_hit_header(line: str) -> dict[str, str]:
+    """Parse ``N. <memory_id> score=… cos=… topic=… project=… created_at=…``.
+
+    Asserts the five header fields are present in that order.  Returns
+    the rank and memory id under ``_number``/``_memory_id`` plus one key
+    per field.
+    """
+    number, memory_id, fields_text = line.split(" ", 2)
+    chunks = [chunk.partition("=") for chunk in fields_text.split(" ")]
+    assert [key for key, _, _ in chunks] == list(_EXPECTED_HEADER_FIELDS), line
+    fields = {key: value for key, _, value in chunks}
+    return {"_number": number, "_memory_id": memory_id, **fields}
+
+
+def test_cosine_helper_maps_vector_leg_scores() -> None:
+    """cos = 1 - (1 - leg score)²/2: 1.0→1.0, 0.5528→~0.90, 0.6838→~0.95."""
+    assert _cosine_from_vector_score(1.0) == 1.0
+    assert _cosine_from_vector_score(0.5528) == pytest.approx(0.90, abs=1e-4)
+    assert _cosine_from_vector_score(0.6838) == pytest.approx(0.95, abs=1e-4)
+
+
+def test_excerpt_short_content_is_returned_whole() -> None:
+    """Content of at most 240 characters is the whole excerpt, unchanged."""
+    content = "You need to use an API key in the Authorization header."
+    assert _make_excerpt(content, _query_tokens("authorization")) == content
+    assert _make_excerpt("x" * 240, _query_tokens("nope")) == "x" * 240
+    assert "\n" not in _make_excerpt("first line\n" + "y" * 300, [])
+
+
+def test_excerpt_without_query_token_is_first_sentence() -> None:
+    """Longer content without a query token yields its first sentence."""
+    first = "The loci e2e harness retries a failed flaky step 3 times."
+    content = first + " " + "padding sentence " * 30
+    assert len(content) > 240
+    assert _make_excerpt(content, _query_tokens("completely absent")) == first
+
+
+def test_excerpt_long_first_sentence_is_cut_at_word_boundary() -> None:
+    """The first-sentence fallback cuts over-budget text at a word edge."""
+    sentence = " ".join(f"w{i}" for i in range(200))  # ~690 chars, no "."
+    excerpt = _make_excerpt(sentence, _query_tokens("absent"))
+    assert len(excerpt) <= 240
+    assert excerpt.endswith("…")
+    body = excerpt[:-1]
+    assert sentence.startswith(body)
+    assert sentence[len(body)] == " "  # the cut falls between words
+
+
+def test_excerpt_window_holds_the_query_tokens() -> None:
+    """The token window is cut at word boundaries and marked at cut ends."""
+    content = "word " * 60 + "needle token " + "word " * 60
+    assert len(content) > 240
+    excerpt = _make_excerpt(content, _query_tokens("needle token"))
+    assert len(excerpt) <= 240
+    assert "needle" in excerpt and "token" in excerpt
+    assert excerpt.startswith("…") and excerpt.endswith("…")
+    body = excerpt[1:-1]
+    index = content.find(body)
+    assert index > 0 and content[index - 1] == " "
+    assert index + len(body) < len(content) and content[index + len(body)] == " "
+
+
+def test_recall_hit_header_fields_and_excerpt(tmp_db: Path) -> None:
+    """LC.1: the hit header carries the §5.4 fields in order; short
+    content becomes the whole excerpt line."""
+
+    async def _check() -> None:
+        content = "You need to use an API key in the Authorization header."
+        async with Client(FastMCPTransport(mcp)) as client:
+            saved = await client.call_tool(
+                "loci_save",
+                {
+                    "content": content,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert saved.is_error is False, saved.content
+            memory_id = saved.content[0].text.strip()
+
+            recall = await client.call_tool(
+                "loci_recall",
+                {
+                    "query": "authorization",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert recall.is_error is False, recall.content
+            lines = recall.content[0].text.split("\n")
+            header = _parse_hit_header(lines[0])
+            assert header["_number"] == "1."
+            assert header["_memory_id"] == memory_id
+            assert header["project"] == "test"
+            assert header["topic"] == "uncategorized"
+            assert header["created_at"].startswith("20")
+            assert "T" in header["created_at"]
+            # A single memory is always in the vector leg → numeric cosine.
+            assert header["cos"] != "-"
+            assert len(header["cos"].split(".")[1]) == 4
+            # Short content: the whole content is the excerpt line.
+            assert lines[1] == "   " + content
+            assert len(lines[1]) - 3 <= 240
+
+    asyncio.run(_check())
+
+
+def test_recall_cos_dash_for_lexical_only_hit(tmp_db: Path) -> None:
+    """A hit outside the vector leg's 2k results prints cos=-."""
+
+    async def _check() -> None:
+        query = "deployment"
+        provider = build_provider("fake")
+        (vector,) = await provider.embed_query([query])
+        # Unit vector orthogonal to the query vector (Gram-Schmidt on e0).
+        dot = vector[0]
+        orth = [-dot * v for v in vector]
+        orth[0] += 1.0
+        norm = sum(x * x for x in orth) ** 0.5
+        orth = [x / norm for x in orth]
+
+        def steer(amount: float) -> list[float]:
+            return [vector[i] + amount * orth[i] for i in range(len(vector))]
+
+        store, vec_idx, lex_idx = build_store(tmp_db, len(vector))
+        assert vec_idx is not None and lex_idx is not None
+        with closing(store), closing(vec_idx), closing(lex_idx):
+            await store.upsert_topic("topic", "project", "Topic")
+            # k=2 → per_leg_k=4.  The vector leg keeps the four steered
+            # vectors (distances 0, ~0.10, ~0.15, ~0.29); lex1 (distance
+            # ~1.3) falls outside it while matching the query lexically —
+            # a fused hit with no vector provenance.
+            rows = (
+                ("top", vector, "deployment procedure alpha"),
+                ("vec2", steer(0.1), "plain unrelated words"),
+                ("vec3", steer(-0.15), "other plain content"),
+                ("vec4", steer(0.3), "more plain content"),
+                ("lex1", steer(-5.0), "deployment deployment deployment green"),
+            )
+            for memory_id, embedding, content in rows:
+                await store.append(
+                    Memory(
+                        memory_id,
+                        "project",
+                        "topic",
+                        content,
+                        embedding,
+                        memory_id,
+                        "fake",
+                    )
+                )
+                await vec_idx.index_memory(memory_id, embedding)
+
+        async with Client(FastMCPTransport(mcp)) as client:
+            recall = await client.call_tool(
+                "loci_recall",
+                {"query": query, "db": str(tmp_db), "provider": "fake", "k": 2},
+            )
+            assert recall.is_error is False, recall.content
+            lines = recall.content[0].text.split("\n")
+            assert lines[0].startswith("1. top score=")
+            top_header = _parse_hit_header(lines[0])
+            # Distance 0 → leg score 1.0 → cosine 1.0000.
+            assert top_header["cos"] == "1.0000"
+            assert top_header["topic"] == "Topic"
+            assert top_header["project"] == "project"
+            assert top_header["created_at"]
+            assert lines[2].startswith("2. lex1 score=")
+            lex_header = _parse_hit_header(lines[2])
+            assert lex_header["cos"] == "-"
+            assert lex_header["topic"] == "Topic"
+            # Short contents are their own excerpt lines.
+            assert lines[1] == "   deployment procedure alpha"
+            assert lines[3] == "   deployment deployment deployment green"
+            # The vector-only decoys never reach the fused top 2.
+            text = recall.content[0].text
+            assert "vec2" not in text and "vec3" not in text and "vec4" not in text
+
+    asyncio.run(_check())
+
+
+def test_recall_k6_output_stays_under_3kb(tmp_db: Path) -> None:
+    """Six hits with max-budget excerpts stay under 3 KB (plan §5.4)."""
+
+    async def _check() -> None:
+        provider = build_provider("fake")
+        contents = [f"lighthouse memory {n}: " + "violet " * 40 for n in range(6)]
+        embeddings = await provider.embed_query(contents)
+        store, vec_idx, lex_idx = build_store(tmp_db, len(embeddings[0]))
+        assert vec_idx is not None and lex_idx is not None
+        with closing(store), closing(vec_idx), closing(lex_idx):
+            await store.upsert_topic("topic", "project", "Topic")
+            for n, (content, embedding) in enumerate(zip(contents, embeddings)):
+                memory_id = f"lh-{n}"
+                await store.append(
+                    Memory(
+                        memory_id,
+                        "project",
+                        "topic",
+                        content,
+                        embedding,
+                        memory_id,
+                        "fake",
+                    )
+                )
+                await vec_idx.index_memory(memory_id, embedding)
+
+        async with Client(FastMCPTransport(mcp)) as client:
+            recall = await client.call_tool(
+                "loci_recall",
+                {
+                    "query": "lighthouse violet",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "k": 6,
+                },
+            )
+            assert recall.is_error is False, recall.content
+            text = recall.content[0].text
+            assert len(text.encode("utf-8")) < 3 * 1024
+            lines = text.split("\n")
+            headers = [line for line in lines if not line.startswith("   ")]
+            excerpts = [line for line in lines if line.startswith("   ")]
+            assert len(headers) == 6
+            assert len(excerpts) == 6
+            for header in headers:
+                fields = _parse_hit_header(header)
+                assert fields["project"] == "project"
+                assert fields["topic"] == "Topic"
+                assert fields["created_at"]
+            for excerpt in excerpts:
+                assert len(excerpt) - 3 <= 240
+                assert "lighthouse" in excerpt or "violet" in excerpt
 
     asyncio.run(_check())

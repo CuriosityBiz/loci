@@ -27,6 +27,7 @@ pytest workers) and invalidated when ``cache_clear()`` is called.
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from datetime import UTC, datetime
 from typing import Any
@@ -163,6 +164,116 @@ async def loci_status(
         return f"error: {exc}"
 
 
+# ---------------------------------------------------------------------------
+# Recall output helpers (plan 2026-12-22 §5.4, segment LC.1)
+# ---------------------------------------------------------------------------
+
+# Excerpt budget for one hit: the excerpt line body (without its
+# two-space indent) is at most this many characters and never holds a
+# line break.  Ellipsis markers count inside the budget.
+_EXCERPT_MAX_CHARS = 240
+
+_WORD_RE = re.compile(r"\w+")
+_SENTENCE_END_RE = re.compile(r"[.!?]")
+
+
+def _cosine_from_vector_score(leg_score: float) -> float:
+    """Convert a vector-leg score to cosine similarity.
+
+    The vector leg scores a hit ``1 - L2_distance`` on L2-normalised
+    vectors (mem_core.types.Hit).  For unit vectors ``L2**2 = 2 - 2*cos``,
+    so with ``d = 1 - leg_score`` the cosine is ``1 - d**2 / 2``:
+    1.0 maps to 1.0, 0.5528 to ~0.90 and 0.6838 to ~0.95 (plan §5.4).
+    """
+    d = 1.0 - leg_score
+    return 1.0 - d * d / 2.0
+
+
+def _query_tokens(query: str) -> list[str]:
+    r"""Lower-cased word tokens of *query*.
+
+    The same tokenisation FTS5 uses for queries — ``fts5_escape``
+    (mem_core.lexical.fts5_index) extracts ``re.findall(r"\w+", query)``.
+    """
+    return [token.lower() for token in _WORD_RE.findall(query)]
+
+
+def _first_sentence_excerpt(text: str) -> str:
+    """First sentence of *text*, cut at a word boundary when over budget.
+
+    Fallback for content that holds no query token — a hit found by the
+    vector leg only.  A cut end is marked with an ellipsis that counts
+    inside the excerpt budget.
+    """
+    match = _SENTENCE_END_RE.search(text)
+    sentence = text[: match.end()] if match else text
+    if len(sentence) <= _EXCERPT_MAX_CHARS:
+        return sentence
+    keep = sentence[: _EXCERPT_MAX_CHARS - 1]
+    boundary = max(keep.rfind(" "), keep.rfind("\t"))
+    if boundary > 0:
+        keep = keep[:boundary]
+    return keep + "…"
+
+
+def _token_window_excerpt(
+    text: str, words: list[tuple[int, int]], query_set: set[str]
+) -> str:
+    """Window of *text* holding the most distinct query tokens.
+
+    *words* are the (start, end) spans of the word tokens of *text*.
+    The window is cut at word boundaries and holds at most
+    ``_EXCERPT_MAX_CHARS`` characters including its ellipsis markers
+    (two are reserved up front).  Ties prefer the earlier window.
+    """
+    budget = _EXCERPT_MAX_CHARS - 2
+    is_query = [text[start:end].lower() in query_set for start, end in words]
+    best_key = (-1, 0)
+    best_start = best_end = 0
+    for i, (start, _) in enumerate(words):
+        seen: set[str] = set()
+        end = start
+        for j in range(i, len(words)):
+            word_start, word_end = words[j]
+            if j > i and word_end - start > budget:
+                break
+            if is_query[j]:
+                seen.add(text[word_start:word_end].lower())
+            end = word_end
+        key = (len(seen), -start)
+        if key > best_key:
+            best_key = key
+            best_start, best_end = start, end
+    excerpt = text[best_start:best_end]
+    if best_start > 0:
+        excerpt = "…" + excerpt
+    if best_end < len(text):
+        excerpt += "…"
+    if len(excerpt) > _EXCERPT_MAX_CHARS:  # pathological word over budget
+        excerpt = excerpt[: _EXCERPT_MAX_CHARS - 1] + "…"
+    return excerpt
+
+
+def _make_excerpt(content: str, query_tokens: list[str]) -> str:
+    """Build the excerpt body for one recall hit (plan §5.4).
+
+    The whole content when it is at most ``_EXCERPT_MAX_CHARS``
+    characters; otherwise the window holding the most distinct query
+    tokens (cut at word boundaries), or — when the content holds no
+    query token, as for a vector-leg-only hit — its first sentence.
+    Line breaks never appear in the result; a cut end is marked "…".
+    """
+    text = content.replace("\r", " ").replace("\n", " ")
+    if len(text) <= _EXCERPT_MAX_CHARS:
+        return text
+    words = [(m.start(), m.end()) for m in _WORD_RE.finditer(text)]
+    text_tokens = {text[start:end].lower() for start, end in words}
+    query_set = {token for token in query_tokens if token in text_tokens}
+    if query_set:
+        return _token_window_excerpt(text, words, query_set)
+    return _first_sentence_excerpt(text)
+
+
 @mcp.tool()
 async def loci_recall(
     query: str = "",
@@ -176,6 +287,12 @@ async def loci_recall(
     """Search the mem-core memory store for relevant memories.
 
     Hybrid retrieval: vector + lexical (BM25) → RRF fusion → top-k hits.
+
+    Output: one header line and one excerpt line per hit —
+    ``N. <id> score=<rrf> cos=<cosine|-> topic=<topic> project=<project>
+    created_at=<created_at>`` followed by a two-space-indented excerpt
+    of at most 240 characters (plan 2026-12-22 §5.4).  ``cos`` is the
+    vector-leg score converted to cosine; ``-`` for lexical-only hits.
 
     Args:
         query: Search query text.
@@ -213,9 +330,38 @@ async def loci_recall(
             if not hits:
                 return "No hits"
 
+            # Plan §5.4 (LC.1): every hit also carries cosine, topic,
+            # project, created_at and a matched excerpt.  cos comes from
+            # the vector leg's scores ("-" for lexical-only hits); the
+            # rest from one find_memory per hit plus the topic map.
+            vector_scores = {leg.memory_id: leg.score for leg in explanation.vector_leg}
+            topic_names = {
+                topic_id: name for topic_id, name, *_ in await store.list_topics()
+            }
+            query_tokens = _query_tokens(query)
             lines = []
             for i, hit in enumerate(hits, start=1):
-                lines.append(f"{i}. {hit.memory_id} score={hit.score:.4f}")
+                memory = await store.find_memory(hit.memory_id)
+                if memory is None:
+                    lines.append(
+                        f"{i}. {hit.memory_id} score={hit.score:.4f}"
+                        " cos=- topic=- project=- created_at=-"
+                    )
+                    lines.append("   -")
+                    continue
+                leg_score = vector_scores.get(hit.memory_id)
+                cos_text = (
+                    "-"
+                    if leg_score is None
+                    else f"{_cosine_from_vector_score(leg_score):.4f}"
+                )
+                topic = topic_names.get(memory.topic_id, memory.topic_id)
+                lines.append(
+                    f"{i}. {hit.memory_id} score={hit.score:.4f}"
+                    f" cos={cos_text} topic={topic} project={memory.project}"
+                    f" created_at={memory.created_at}"
+                )
+                lines.append("   " + _make_excerpt(memory.content, query_tokens))
             if explanation.event_time_predicate:
                 lines.append(
                     f"event_time_predicate: {explanation.event_time_predicate}"
