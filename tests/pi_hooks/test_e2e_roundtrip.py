@@ -197,12 +197,13 @@ def saved_text_containing(server: LociStdio, needle: str) -> str | None:
 def learn_in_session(session_dir: Path, db: Path, state_dir: Path, mark: str) -> str:
     """Run sessions until the decision carrying `mark` is saved; return its text.
 
-    A local model may answer that nothing in the exchange is worth keeping.
-    One repeat is allowed before the gate fails.
+    A local model may answer that nothing in the exchange is worth keeping, or
+    extract the fact without the nonce; both are model behaviour, not a
+    pipeline fault, so the gate runs more than one session before it fails.
     """
     env = session_env(db, state_dir)
     prompt = DECISION_PROMPT.format(mark=mark)
-    for _attempt in range(2):
+    for _attempt in range(4):
         proc = one_shot(session_dir, prompt, env)
         assert_no_extension_error(proc)
         with recalling(db) as server:
