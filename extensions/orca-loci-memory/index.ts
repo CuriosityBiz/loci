@@ -12,7 +12,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
@@ -145,6 +145,20 @@ function loadConfig(mode: string | undefined, hasSessionFile: boolean): MemoryCo
   };
 }
 
+/** Write the hooks mode back to config.json, keeping the other keys (§4.7). */
+function persistHooksMode(config: MemoryConfig): void {
+  const path = join(config.stateDir, "config.json");
+  let fileCfg: Record<string, unknown> = {};
+  try {
+    fileCfg = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    // missing or invalid: persist only what this session knows
+  }
+  fileCfg.hooks = config.hooks;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(fileCfg, null, 2)}\n`);
+}
+
 /** Strip code fences, URLs and path-like runs from a prompt (briefing query). */
 function sanitizePrompt(text: string): string {
   return text
@@ -267,7 +281,13 @@ function leafId(ctx: ExtensionContext): string | null {
   }
 }
 
-type SettableCtx = { hasUI?: boolean; ui?: { setStatus?: (k: string, v: string | undefined) => void } };
+type SettableCtx = {
+  hasUI?: boolean;
+  ui?: {
+    setStatus?: (k: string, v: string | undefined) => void;
+    notify?: (message: string, type?: "info" | "warning" | "error") => void;
+  };
+};
 
 export default function (pi: ExtensionAPI) {
   const S = {
@@ -310,6 +330,16 @@ export default function (pi: ExtensionAPI) {
   const refreshStatus = (ctx: SettableCtx): void => {
     const mode = S.config?.hooks ?? "off";
     setStatus(ctx, `loci-memory: ${mode} · ${queueLength()} queued`);
+  };
+
+  /** Command output: a notify when there is a UI, hook.log otherwise. */
+  const notify = (ctx: SettableCtx, text: string): void => {
+    try {
+      if (ctx.hasUI) ctx.ui?.notify?.(text, "info");
+      else log(text);
+    } catch {
+      // notify is best effort
+    }
   };
 
   /** Queue a flush behind the ones already queued; each gets its own bound. */
@@ -430,6 +460,15 @@ export default function (pi: ExtensionAPI) {
     try {
       const config = S.config;
       if (!config || config.hooks === "off" || config.hooks === "extract") return undefined;
+      // LOCI_MEMORY_CLOUD_BRIEF=0: no briefing when the session model is not
+      // a local provider, because brief content enters that model's context (§4.7).
+      if (!config.cloudBrief) {
+        const provider = ctx.model?.provider ?? "";
+        if (!config.localProviders.some((p) => p.toLowerCase() === provider.toLowerCase())) {
+          log(`brief skipped cloud_provider ${provider || "unknown"}`);
+          return undefined;
+        }
+      }
       if (event.messageType !== "user" || !event.prompt?.trim()) return undefined;
       if (!S.client?.isReady()) {
         log("brief skipped client_unavailable");
@@ -765,6 +804,72 @@ export default function (pi: ExtensionAPI) {
       S.client = null;
       setStatus(ctx, undefined);
     }
+  });
+
+  // -- /loci-memory command (§4.7) ---------------------------------------------
+
+  const MODES: Record<string, string> = {
+    off: "off",
+    brief: "brief",
+    "brief-only": "brief",
+    extract: "extract",
+    "extract-only": "extract",
+    all: "all",
+  };
+
+  pi.registerCommand("loci-memory", {
+    description: "loci memory: status | flush | off | brief-only | extract-only | all",
+    handler: async (args, ctx) => {
+      try {
+        const sub = (args ?? "").trim().split(/\s+/)[0].toLowerCase();
+        const config = S.config;
+        if (!config) {
+          notify(ctx, "loci-memory: not initialized (session_start has not run)");
+          return;
+        }
+        if (sub === "" || sub === "status") {
+          const last = S.lastExtractTime ? new Date(S.lastExtractTime).toISOString() : "never";
+          notify(
+            ctx,
+            `loci-memory: mode=${config.hooks} queued=${queueLength()} lastExtract=${last}${S.lastError ? ` lastError=${S.lastError}` : ""}`,
+          );
+          return;
+        }
+        if (sub === "flush") {
+          if (!S.client) {
+            notify(ctx, "loci-memory: the client is not running; restart the session");
+            return;
+          }
+          const result = await enqueueFlush(config.stateDir, config.shutdownFlushS * 1000);
+          notify(ctx, `loci-memory flush: saved=${result.saved.length} kept=${result.kept} failed=${result.failed}`);
+          refreshStatus(ctx);
+          return;
+        }
+        const mode = MODES[sub];
+        if (!mode) {
+          notify(ctx, "loci-memory usage: status | flush | off | brief | brief-only | extract | extract-only | all");
+          return;
+        }
+        // A mode change needs the client session_start built; in off mode the
+        // extension never started, so the mode lives in config.json for the next session.
+        if (!S.client) {
+          notify(ctx, `loci-memory: the extension is off (mode=${config.hooks}); restart the session to change the mode`);
+          return;
+        }
+        config.hooks = mode;
+        let persisted = true;
+        try {
+          persistHooksMode(config);
+        } catch (err) {
+          persisted = false;
+          log(`config.json write failed: ${String(err)}`);
+        }
+        refreshStatus(ctx);
+        notify(ctx, `loci-memory: mode=${mode}${persisted ? " (saved to config.json)" : " (this session only)"}`);
+      } catch (err) {
+        log(`command loci-memory failed ${String(err)}`);
+      }
+    },
   });
 }
 
