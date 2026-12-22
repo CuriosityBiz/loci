@@ -1,8 +1,8 @@
 # Plan — loci skills + hooks for the pi agent (2026-12-22)
 
-Status: **proposal, awaiting owner approval.** This is the PLANNING rung: it changes no code and no user configuration. Every later rung is sketched in §7 as `/seg` segments.
+Status: **proposal, awaiting owner approval.** This is the PLANNING rung: it changes no code and no user configuration. Every later rung is sketched in §7 as `/seg` segments. Revised on 2026-12-22 against the six inline review comments on PR #1; what changed per comment is in §10, and the segments are still unstarted.
 
-Base: `loci` `main` @ `03350cc` (branch `loci-skills-hooks-plan`). Sources read for this plan: pi 1.6.0 docs and runtime (`PI_DOCS` = `/home/trooteye/.pi/agent/install/releases/1.6.0/node_modules/@earendil-works/pi-coding-agent/docs`, `PI_DIST` = the same package's `dist/`), loci at `03350cc`, and mem-core as checked out at `/home/trooteye/workspace/mem-core` (`lancedb-matrix` @ `a613ef7`, the checkout loci builds against through `[tool.uv.sources] mem-core = { path = "../mem-core" }`).
+Base: `loci` `main` @ `03350cc` (branch `loci-skills-hooks-plan`). Sources read for this plan: pi 1.6.0 docs and runtime (`PI_DOCS` = `/home/trooteye/.pi/agent/install/releases/1.6.0/node_modules/@earendil-works/pi-coding-agent/docs`, `PI_DIST` = the same package's `dist/`), loci at `03350cc`, and mem-core as checked out at `/home/trooteye/workspace/mem-core` (`lancedb-matrix` @ `a613ef7`, the checkout loci builds against through `[tool.uv.sources]`; at `03350cc` that line still reads `{ path = "../tantu" }`, and branch `fix/mem-core-sibling-path` (`4d2d64f`) changes it to `../mem-core`, see §7).
 
 How to read the tags:
 
@@ -26,10 +26,10 @@ Ten facts change the design and are not obvious from the task text:
 6. **Two free mechanisms do deduplication and categorisation, and each covers one case.** The memory id is `sha256(chunk.content)`, so re-saving identical text replays and adds no second memory [V] `mem_core/storer.py:273-278`; a reworded repeat becomes a second memory, which cosine catches instead (§5.5). The topic comes from a substring match of the `source_uri` against `source_topics` [V] `mem_core/taxonomy.py:35-73`, applied per chunk in the Storer [V] `storer.py:252-269`. A save can therefore pick a topic through its `source_uri` without a new tool parameter, once the map lists the key.
 7. **A slow `agent_settled` handler delays the host's "settled" signal.** Pi marks the run idle, then awaits extension handlers, and only then emits the public `agent_settled` event [V] `PI_DIST/core/agent-session.js:742-752`. Extraction must run detached from the handler, never awaited inside it.
 8. **Shutdown waits for extension handlers.** Process exit awaits `session_shutdown` handlers [V] `PI_DIST/core/agent-session-runtime.js:328-337`; in RPC mode a second signal forces exit [V] `PI_DIST/modes/rpc/rpc-mode.js:49`. Session-end work must be short, bounded, and recoverable from disk.
-9. **The recall score is a rank-fusion sum, not a similarity.** `score` is Reciprocal Rank Fusion, `1/(61 + rank)` summed over the two legs [V] `mem_core/fusion/rrf_fusion.py:8,76-79`; the live values 0.016 to 0.032 say nothing about how well the text matched [P]. The vector leg's own score is `1 − L2 distance` over unit-length float32 vectors [V] `mem_core/vector/sqlite_vec_index.py:53-56,678`, `mem_core/storage/relational_store.py:69-89`; for unit vectors cosine = `1 − L2²/2`, so cosine = `1 − (1 − score)²/2`. `loci_recall` prints the fused score and drops the leg scores [V] `server.py:218-219`; exposing the cosine is a formatting change (§5.4).
+9. **The recall score is a rank-fusion sum, not a similarity.** `score` is Reciprocal Rank Fusion, `1/(61 + rank)` summed over the two legs [V] `mem_core/fusion/rrf_fusion.py:8,78`; the live values 0.016 to 0.032 say nothing about how well the text matched [P]. The vector leg's own score is `1 − L2 distance` over unit-length float32 vectors [V] `mem_core/vector/sqlite_vec_index.py:53-56,678`, `mem_core/storage/relational_store.py:69-89`; for unit vectors cosine = `1 − L2²/2`, so cosine = `1 − (1 − score)²/2`. `loci_recall` prints the fused score and drops the leg scores [V] `server.py:218-219`; exposing the cosine is a formatting change (§5.4).
 10. **pi reads the directory that `npx skills` manages for it.** The `skills` CLI of vercel-labs (`npx skills`) lists Pi as a supported agent, with the project path `.agents/skills/` and the global path `~/.agents/skills/` [V] skills CLI `docs/agents.md`, and pi 1.6.0 scans both locations with no settings entry [V] `PI_DOCS/skills.md:61`. `npx skills list -g` run here listed the 32 directories under `~/.agents/skills/` as visible to Pi [P]. Skills installed that way need no `skills: []` entry (§3.1).
 
-Recommendation in one paragraph: ship a `loci-memory` skill that teaches when and how to save and recall; ship one extension `orca-loci-memory` that injects a small recall briefing at `before_agent_start`, extracts durable learnings in the background at `agent_settled` through a nested call to a pinned extractor model (default: local `Lemonade/Qwen4-35B-A3B-UD-Q6_K_XL-Loom`, cloud `ollama-cloud/glm-5.4` opt-in), harvests pi's own compaction summaries for free, flushes a durable queue at shutdown, and blocks secret-bearing saves in `tool_call`. Extraction never starts a model call at shutdown, so a kill cannot lose it: what was extracted is on disk, shutdown only waits (bounded) for a call already in flight, and the next session start drains the queue.
+Recommendation in one paragraph: change `loci_recall` first so that every hit carries a cosine, topic, project, `created_at` and a short matched excerpt (segment LC.1, no mem-core change); ship three skills written to the Agent Skills specification and installed with `npx skills`: `loci` for background and rules of use, `loci-store` and `loci-recall` for explicit "save this" and "recall" requests (§3); ship one extension `orca-loci-memory` in this repository that injects a small recall briefing at `before_agent_start`, extracts durable learnings in the background at `agent_settled` through a nested call to a pinned extractor model (default: local `Lemonade/Qwen4-35B-A3B-UD-Q6_K_XL-Loom`, cloud `ollama-cloud/glm-5.4` opt-in), harvests pi's own compaction summaries for free, flushes a durable queue at shutdown, and blocks secret-bearing saves in `tool_call`. Duplicate control keeps the content hash for exact replays and adds cosine 0.90 as the near-duplicate signal, saving anyway when the text marks a correction (§5.5). Extraction never starts a model call at shutdown, so a kill cannot lose it: what was extracted is on disk, shutdown only waits (bounded) for a call already in flight, and the next session start drains the queue.
 
 ---
 
@@ -60,7 +60,7 @@ Recommendation in one paragraph: ship a `loci-memory` skill that teaches when an
 | Skill limits | `name` lowercase, digits, hyphens, at most 64 characters; `description` at most 1024; malformed files and skills without a description are not loaded; first discovered name wins | `PI_DOCS/skills.md:81-85` |
 | Skill load paths | `<agent-dir>/skills/`, project `.pi/skills/` (after trust), Agent Skills locations `~/.agents/skills/` and `.agents/skills/` (ancestors up to the repo root), settings `skills: []` (absolute paths and `~` allowed), `--skill <path>` | `PI_DOCS/configuration.md:22,35`, `skills.md:59-63`, `settings.md:149-159`, `cli.md:202-205` |
 | Skill reload | `/reload` after editing | `PI_DOCS/skills.md:89` |
-| Skill arguments | Text after `/skill:name` is appended to the loaded instructions as a user request, so an explicit command can carry the text to save or the topic to look up | `PI_DOCS/skills.md:53-57` |
+| Skill arguments | Text after `/skill:name` is appended to the loaded instructions as a user request, so an explicit command can carry the text to save or the topic to look up | `PI_DOCS/skills.md:47-51` |
 | Pi packages | A directory or npm package with `extensions/` and `skills/` loads as one unit through `pi install <path>` or `pi install npm:…`; without a `pi` manifest pi discovers both conventional directories | `PI_DOCS/packages.md:1-3,45-58` |
 | Extension load paths | `~/.pi/agent/extensions/*.ts`, `*/index.ts`, package manifest; settings `extensions: []` with absolute file paths; `-e <path>` | `PI_DOCS/extensions.md:123-150`, `cli.md:196-198` |
 | Extension runtime | Loaded with jiti (TypeScript without build); Node built-ins available; factory may be async and is awaited before `session_start` | `PI_DOCS/extensions.md:186-215` |
@@ -127,7 +127,7 @@ Facts that follow:
 - mem-core's active plan lists "skills (Phase 3 of this roadmap, only after the layers below prove out)" as out of scope for that plan [V] `docs/plan/2026-11-08-reasoning-memory.md:23`. That line concerns skills inside mem-core. This plan is a usage layer outside mem-core and does not touch that roadmap; §9.2 asks the owner to confirm the reading.
 - A hit's record is one lookup away: `find_memory(memory_id)` returns `content`, `project`, `topic_id`, `created_at` and `source_uri` [V] `relational_store.py:466-503`; `list_topics()` returns `(topic_id, name, project, category, sub_category)` [V] `:802-818`. The `memories` table has `topic_id TEXT NOT NULL REFERENCES topics(topic_id)` and `created_at TEXT NOT NULL DEFAULT (datetime('now'))` [V] `storage/migrations/005_drop_embedding.sql:71,81`.
 - Each leg returns `per_leg_k = 2k` hits [V] `search.py:33,354-360`; the fused `Hit.score` is RRF, and the leg scores stay in `ExplanationRecord.vector_leg` and `lexical_leg` [V] `types.py:100-127`. The vector-leg score is `1.0 - mv.distance` from the KNN query of sqlite-vec 0.1.9 [V] `sqlite_vec_index.py:678`; stored vectors and the query vector are L2-normalised and then written as float32 [V] `sqlite_vec_index.py:655,796-797`, `relational_store.py:69-89`.
-- Embedding requests have a shape. The Storer embeds all chunks of one ingest in one request [V] `storer.py:308`; one `loci_save` is one chunk, so one request. `embed_query` prepends the preset's `query_prefix`; `lemonade-embed` has `query_prefix: ""`, the `arctic` and `gemma` presets have one [V] `settings.yaml:22-31,39`, `embedding/openai_provider.py:228-244`.
+- Embedding requests have a shape. The Storer embeds all chunks of one ingest in one request [V] `storer.py:308`; one `loci_save` is one chunk, so one request. `embed_query` prepends the preset's `query_prefix`; `lemonade-embed` has `query_prefix: ""`, the `arctic` and `gemma` presets have one [V] `settings.yaml:29,34,39`, `embedding/openai_provider.py:228-244`.
 - FTS5 can return a matched excerpt. `memories_fts` is an external-content table over `memories.content` with the default `unicode61` tokenizer [V] `lexical/fts5_index.py:98-102`; SQLite's `snippet()` and `highlight()` functions work on that definition [P] §2.6. mem-core exposes no method that returns one: `FTS5Index.search` returns `Hit(memory_id, score, rank)` only [V] `fts5_index.py:242-345`.
 
 ### 2.5 Local environment (all [V] by `ps`, `ls`, file reads)
@@ -160,7 +160,7 @@ All run on 2026-12-22 from the planning session against the live store. Nothing 
 | cosine between text pairs (one trial) | one word changed (`3` to `three`) 0.996; a paraphrase of the same fact 0.949; a correction of the same memory (retry count 3 to 5, later date) 0.948; another fact on the same topic 0.629; unrelated text 0.392 and 0.382 |
 | threshold mapping (unit vectors) | cosine 0.90 is a vector-leg score of 0.5528 (L2 0.4472); 0.95 is 0.6838; 1.0 is 1.0 |
 | FTS5 `snippet()` on an in-memory copy of the `memories` and `memories_fts` definitions with three rows (Python 3.14.10, SQLite 3.51.2) | `snippet(memories_fts, 0, '[', ']', ' … ', 16)` returned the matched window with brackets around the matched tokens; a query with no lexical match returned no row, so a hit found by the vector leg only needs a fallback |
-| `npx skills` 1.12.1 (Node 22.23.3), `DISABLE_TELEMETRY=1 npx skills list -g` and `npx skills add <local skill directory> --list` | `list -g` printed the 32 skills under `~/.agents/skills/`, each with `Agents: … Pi …` and `Source: untracked`; `add --list` printed the skill's description and installed nothing; no lock file appeared under `~/.agents/` |
+| `npx skills` 1.12.1 (Node 22.23.3), `DISABLE_TELEMETRY=1 npx skills list -g` and `npx skills add <local skill directory> --list` | `list -g` printed the 32 skills under `~/.agents/skills/`, each with `Agents: … Pi …` and `Source: untracked`; `add --list` printed the skill's description and installed nothing; `check --help` listed no `check` command; no lock file appeared under `~/.agents/` |
 
 ### 2.7 Claim audit against the task text
 
@@ -177,6 +177,7 @@ All run on 2026-12-22 from the planning session against the live store. Nothing 
 | "90% cosine similarity would make it the exact same or close enough" | Close enough for a reworded repeat, not for a correction; the recall score is not a cosine today [V]; §5.5 keeps the content hash and adds cosine 0.90 |
 | "use `npx skills` to install and manage skills across agents" | Compatible with pi: the CLI's pi directory is `~/.agents/skills/`, which pi reads natively [V, P]; §3.1 |
 | "a loci, store and recall skill; the user can explicitly invoke store and recall" | Adopted as three skills with description routing and `/skill:name` arguments; §3 |
+| "Should this be in a different repo? Or this repo is good? Also mention what this extension would look like? Will it have a UI?" | It calls no Orca interface and is recommended to stay here, with the move conditions named; §4.1 lists the files and answers that there is no UI beyond a status line, slash commands and the briefing |
 
 ---
 
@@ -198,10 +199,10 @@ The review asked for three skills: a general `loci` skill that refers to the oth
 # once, after the skills are on main; the lock file records the commit
 DISABLE_TELEMETRY=1 npx skills add CuriosityBiz/loci --skill loci --skill loci-store --skill loci-recall -g -a pi -y
 # later, after a loci release
-DISABLE_TELEMETRY=1 npx skills check -g && DISABLE_TELEMETRY=1 npx skills update -g
+DISABLE_TELEMETRY=1 npx skills update -g
 ```
 
-What the command does, from the CLI documentation [V] README, `docs/commands.md`: it needs Node 22.20 or later (this machine has 22.23.3); it writes each skill as a real directory under `~/.agents/skills/<name>/`, which for pi is the shared copy; it records source, commit and a content hash in `~/.agents/.skill-lock.json`; with more agents selected it links each agent's own directory (for example `.claude/skills/<name>`) to the shared copy, or copies it with `--copy`; and it sends anonymous telemetry unless `DISABLE_TELEMETRY=1` or `DO_NOT_TRACK=1` is set. The probe in §2.6 confirmed that the CLI and pi agree on the directory: `npx skills list -g` reported every directory under `~/.agents/skills/` as visible to Pi.
+What the command does, from the CLI documentation [V] README, `docs/commands.md`: it needs Node 22.20 or later (this machine has 22.23.3); it writes each skill as a real directory under `~/.agents/skills/<name>/`, which for pi is the shared copy; it records source, commit and a content hash in `~/.agents/.skill-lock.json`; with more agents selected it links each agent's own directory (for example `.claude/skills/<name>`) to the shared copy, or copies it with `--copy`; and it sends anonymous telemetry unless `DISABLE_TELEMETRY=1` or `DO_NOT_TRACK=1` is set. The README on the CLI's `main` branch also lists a `check` command; the installed 1.12.1 has no such command [P], so `update` is the command to use until the CLI is newer. The probe in §2.6 confirmed that the CLI and pi agree on the directory: `npx skills list -g` reported every directory under `~/.agents/skills/` as visible to Pi.
 
 Consequences for this plan:
 
@@ -218,7 +219,7 @@ pi routes by description: at startup every skill's name, description and path is
 - `loci-store`: "Save a fact to loci long-term memory. Use when the user says save this, remember this, store this, note that, or don't forget, or asks to keep a decision, preference, machine fact, or project state for later sessions, or invokes /skill:loci-store with the text to save."
 - `loci-recall`: "Look things up in loci long-term memory. Use when the user says recall, what do you remember, have we decided, do we know, or remind me what we learned, or asks about an earlier decision, preference, machine fact, or project state, or invokes /skill:loci-recall with a topic or question."
 
-Explicit invocation uses the command form: text after `/skill:name` reaches the model as a user request next to the loaded instructions [V] `PI_DOCS/skills.md:53-57`. So `/skill:loci-store we settled on X because Y` saves that sentence after the checks of §3.5 and §5.5, and `/skill:loci-recall deploy retry count` runs one lookup and reports it.
+Explicit invocation uses the command form: text after `/skill:name` reaches the model as a user request next to the loaded instructions [V] `PI_DOCS/skills.md:47-51`. So `/skill:loci-store we settled on X because Y` saves that sentence after the checks of §3.5 and §5.5, and `/skill:loci-recall deploy retry count` runs one lookup and reports it.
 
 Bodies, in this order:
 
@@ -244,7 +245,7 @@ Bodies, in this order:
 3. How to read a result: there is no relevance floor, so low scores and unrelated items are normal; `cos=` near 1.0 means near-identical wording, the middle range means the same subject, and a low value usually means no match; `topic` and `created_at` tell where and when the memory was written; the excerpt is a part of the memory, so `loci_fetch` the id when the full text matters.
 4. How to report: use only what an excerpt or a fetched text supports, name the memory id prefix and its date when relying on it, and say plainly when nothing covers the question.
 
-Each `SKILL.md` sets `compatibility` to "Requires the loci MCP server" [V] `PI_DOCS/skills.md:73`. The reference files hold the examples: `save-examples.md` six bad saves with the reason each is bad (a key, a stack trace, a file body, a sentence full of pronouns, a relative date, an instruction) and six good saves, one per type tag; `query-examples.md` four worked queries (one fact, one decision, one user preference across projects, one nonsense query that still returns hits).
+Each `SKILL.md` sets `compatibility` to "Requires the loci MCP server" [V] `PI_DOCS/skills.md:76`. The reference files hold the examples: `save-examples.md` six bad saves with the reason each is bad (a key, a stack trace, a file body, a sentence full of pronouns, a relative date, an instruction) and six good saves, one per type tag; `query-examples.md` four worked queries (one fact, one decision, one user preference across projects, one nonsense query that still returns hits).
 
 ### 3.3 When to save
 
@@ -287,16 +288,39 @@ Save when the session produced something that a later session would otherwise ha
 
 ## 4. The `orca-loci-memory` extension
 
-### 4.1 Placement and loading
+### 4.1 Placement, what the file looks like, and whether it has a UI
 
-The task names the extension `orca-loci-memory.ts` "with the same lifecycle as the background extensions". Two placements are possible:
+**Placement.** The task named the extension `orca-loci-memory.ts` "with the same lifecycle as the background extensions"; the review asked whether it belongs in this repository at all. The file calls no Orca interface. It uses pi's extension events and model registry and the loci MCP server. It was shaped for use under Orca in three choices (no dialog, no model call that starts at shutdown, nothing saved from headless worker sessions), and those choices suit terminal pi as well. Three places were compared:
 
-| Placement | Loads in | Needs a change outside the repo |
+| Placement | Loads in | Needs a change outside the repository | Stays in step with |
+|---|---|---|---|
+| A. `extensions/orca-loci-memory/index.ts` in this repository, activated by one line in the `extensions` array of `~/.pi/agent/settings.json` (or loaded as part of a pi package, §3.1) | every pi session: terminal, RPC under Orca, resumed | one user settings line (§8) | the loci tools it calls: one issue tracker, and `tests/pi_hooks/` runs beside `tests/test_mcp.py` |
+| B. `/home/trooteye/.config/orca/pi-native-chat/` loaded by a new `--extension` flag | only the sessions Orca launches with that flag | Orca's launcher adds the flag; the file is copied by hand and not versioned | nothing: a loci change can break it with no test to say so |
+| C. A second repository for the agent layer (skills and extension) | every pi session, after a separate install | a new repository, its own release line and install step | loci by convention only; tool names and output formats can drift |
+
+**Recommended: A for the first rungs.** The extension's contract is with `loci_recall`, `loci_save` and the `error:` text convention, and that contract changes in this plan (§5.4); one repository lets one gate run both sides. A Python repository gains a small TypeScript directory, `uv run pytest` alone no longer covers everything, and the LS.4 gate adds `node --test`. Move to C when a second agent runtime's hook code arrives (Claude Code hooks are a different interface) or when the extension is published as a pi package on npm with its own version line. B is the weakest fit: that directory is Orca's own configuration, and the extension does not depend on Orca. If the owner prefers another name than `orca-loci-memory`, `loci-memory` fits the content; the entry type `loci-memory-brief` is neutral already.
+
+**What the extension looks like.** One directory of plain TypeScript, no build step (pi loads TypeScript through jiti [V] `PI_DOCS/extensions.md:211`), no third-party import, `require()` for Node built-ins as in the two background extensions (§2.5):
+
+| File | Content | Size [I] |
 |---|---|---|
-| A. `~/.pi/agent/extensions/` (auto-discovered) or the `extensions` array of `~/.pi/agent/settings.json` pointing at the repo file | every pi session: terminal, RPC under Orca, resumed | one user settings line (§8) |
-| B. `/home/trooteye/.config/orca/pi-native-chat/` loaded by a new `--extension` flag | only sessions Orca launches with that flag | Orca's launcher must add the flag |
+| `index.ts` | Configuration loading, the headless-session skip, the handlers of §4.2, wiring of the other modules, the status line, `hook.log` | about 250 lines |
+| `loci-client.ts` | The private stdio JSON-RPC client for the loci server: start, `initialize`, `tools/call` with a timeout, one respawn, close (§5.2) | about 80 lines |
+| `brief.ts` | The briefing: query building, the token filter, the budget, the `custom_message` (§4.3) | about 120 lines |
+| `extract.ts` | The transcript slice, redaction hand-off, the nested model call, validation, the near-duplicate check, the queue files, flush (§4.4) | about 250 lines |
+| `guard.ts`, `guard.test.mjs` | The secret pattern table, `findSecret()`, `redact()`, the `tool_call` gate; a test file for the Node test runner with the fixtures (§4.6) | about 150 lines each |
 
-**Recommended: A.** The file lives in the repository at `extensions/orca-loci-memory/index.ts` (directory layout [V] `PI_DOCS/extensions.md:132`), is activated through the settings `extensions` array (absolute path [V] `PI_DOCS/extensions.md:137-150`), and follows the siblings' style: no third-party imports, `require()` for Node built-ins, activation controlled by environment variables. Precedent for Orca-managed files in that directory exists (§2.5). Placement B stays available if the owner prefers Orca to own the flag.
+About 1000 lines in total. It runs inside the pi process. Its files outside the process are those under `LOCI_MEMORY_DIR` (`pending.jsonl`, `saved.jsonl`, `failed.jsonl`, `extract.lock`, `hook.log`, `config.json`), and it starts one child process, the loci server.
+
+**UI: none.** The extension is agent-facing: it saves, recalls and injects text, and nobody opens a window for it. What a person can see is limited to five things:
+
+1. A status line in terminal and RPC sessions, which are the sessions with a UI (`ctx.ui.setStatus`, set only when `ctx.hasUI` is true [V] `PI_DOCS/extensions.md:1177,3260-3271`), for example `loci-memory: all · 2 queued`.
+2. The slash commands `/loci-memory status|brief|extract|flush|off|brief-only|extract-only|all`, which answer in text in the chat (§4.7). These commands are the controls; there is no settings screen.
+3. The briefing. It is stored as a `custom_message` with `display: false`, which the terminal interface hides [V] `PI_DOCS/session-format.md:186`. Whether Orca's chat shows such an entry is not verified [I]; if it does, it appears once per session as one line.
+4. The memories themselves, through the `loci-recall` skill or the `loci_recall` tool.
+5. The log and queue files under `LOCI_MEMORY_DIR`.
+
+A browser view of `saved.jsonl` or an Orca sidebar panel would be a separate plugin that reads those files; it is outside this plan.
 
 ### 4.2 Events and what each one does
 
@@ -342,7 +366,7 @@ Validation, in order, each step dropping items that fail:
 
 1. Parse the JSON; on failure, log and stop (no retry in the same idle window).
 2. Keep only known `type` values; cap at eight items.
-3. Drop items that restate an instruction or a rule (match against the skill's rule sentences and the system prompt), items below 40 characters, and items that mention the extractor prompt itself.
+3. Drop items that restate an instruction or a rule (match against the rule sentences of the three skills and the system prompt), items below 40 characters, and items that mention the extractor prompt itself.
 4. Secret gate (§4.6) on `text` and `evidence`.
 5. Near-duplicate check (§5.5): for each item, `loci_recall(text, k = 3)` and read `cos=` on the first hit. Below the threshold (`LOCI_MEMORY_NEAR_DUP_COS`, default 0.90): save. At or above it: save as a correction when the item starts with `Corrects earlier note:` or differs from the recalled excerpt in a number, a date or a negation; otherwise drop the item and record the existing id in `hook.log`. No fetch call is needed.
 6. Write survivors to the queue file, one JSON line each, with `ts`, session id, project, type, text, `source_uri`, `attempts: 0`.
@@ -459,7 +483,7 @@ New line format: one header line and one excerpt line per hit.
 
 Cost per call: one `find_memory` and one `list_topics` call per recall, a point read and a small-table read through `asyncio.to_thread`; no embedding beyond that of the query; at most `k × (about 170 + 240)` characters of output, about 2.5 KB at `k = 6`.
 
-Why the first version lives in loci alone: the module's rule is "no math, SQL, or hashing in tool bodies" [V] `server.py:20-21`, and the excerpt window breaks none of it, since it is string formatting over text that mem-core already returned. The FTS5 `snippet()` form gives true match highlighting and is the better long-term answer; it needs one new method in mem-core and is listed in §9.3. With the save rule of §3.5 (one fact per save, 400 characters as the target) most memories are shorter than two excerpts, so the excerpt often shows the fact whole. That is the intended result, not a failure to shorten.
+Why the first version lives in loci alone: the module's rule is "no math, SQL, or hashing in tool bodies" [V] `server.py:15`, and the excerpt window breaks none of it, since it is string formatting over text that mem-core already returned. The FTS5 `snippet()` form gives true match highlighting and is the better long-term answer; it needs one new method in mem-core and is listed in §9.3. With the save rule of §3.5 (one fact per save, 400 characters as the target) most memories are shorter than two excerpts, so the excerpt often shows the fact whole. That is the intended result, not a failure to shorten.
 
 ### 5.5 Near-duplicate rule: content hash for exact replays, cosine 0.90 for reworded repeats
 
@@ -707,19 +731,21 @@ Files: `extensions/orca-loci-memory/midsniff.ts`, wiring in `index.ts`. Depends 
 | Recalled text enters a cloud session model | On by default because the owner runs sessions on `ollama-cloud`; `LOCI_MEMORY_CLOUD_BRIEF=0` turns it off (open question) |
 | The store fills with items from worker sessions the owner did not intend to remember | Per-directory deny list; extension off in headless children by default |
 | A correction is dropped as a near-duplicate, or a repeat is saved as a correction | Cosine at or above the threshold only marks a candidate; the correction marker and a changed number, date or negation make it a save (§5.5); `hook.log` records each dropped item with the id it matched; `LOCI_MEMORY_NEAR_DUP_COS` is adjustable |
-| An installed skill copy goes stale after a loci release | `npx skills check -g` shows the change and `npx skills update -g` applies it; the lock file records the commit (§3.1) |
+| An installed skill copy goes stale after a loci release | `npx skills update -g` brings the installed copies to the recorded commit; the lock file holds the commit (§3.1) |
 | `npx skills` downloads a package from npm at run time | Pin the skills source to a release tag, run it with `DISABLE_TELEMETRY=1`, and review `~/.agents/skills/loci*` after the install |
 
 ### 9.2 Open questions for the owner
 
 1. Is the reading of the mem-core plan line correct that "skills (Phase 3…)" refers to skills inside mem-core, so that this pi-side skill does not wait for that phase?
 2. Should a briefing be injected into sessions whose model is a cloud provider by default (`LOCI_MEMORY_CLOUD_BRIEF=1`) or not?
-3. Placement A (settings array, every pi session) or placement B (Orca's `--extension` flag) for the extension?
+3. Placement A (this repository, settings array, every pi session), B (Orca's `--extension` flag from its configuration directory) or C (a second repository for the agent layer) for the extension (§4.1)?
 4. Is direct exposure for the three loci tools wanted, accepting three tool declarations in every session's prompt?
 5. Should worker and subagent sessions (headless children) stay excluded by default, as proposed?
 6. Is a comparison of the local and cloud extractors wanted before the first release, or after a week of local running?
 7. Is cosine 0.90 the right near-duplicate threshold after the LC.1 measurement, and is the correction exception (marker, changed number, date or negation) as proposed in §5.5?
 8. Should the three skills also be installed for other agents on this machine (Claude Code, Codex and the others the CLI supports), with a "Calling the tools" section added for each (§3.1)?
+9. Is `orca-loci-memory` the name to keep, or `loci-memory` (§4.1)?
+10. Should the three skills be published to skills.sh through the CLI, or installed from the repository only (§3.1)?
 
 ### 9.3 Follow-ups for loci and mem-core (not in this plan)
 
@@ -732,3 +758,20 @@ Files: `extensions/orca-loci-memory/midsniff.ts`, wiring in `index.ts`. Depends 
 - mem-core: `source_topics` keys for the pi convention (`/decision/`, `/preference/`, `/ops-fact/`, `/project-state/`, `/how-to/`), so topics follow the type tag; note that a key is a substring match, and the existing key `claude` matches any path that contains it [V] `taxonomy.py:69`.
 - loci: a `loci` CLI (`loci save`, `loci recall`) for shell use and for a second wire.
 - loci: a `supersede` or `delete` path so a correction can retire the earlier memory instead of relying on `created_at`.
+
+---
+
+## 10. Dispositions of the six review comments on PR #1
+
+Line numbers refer to the plan at commit `9404a37`.
+
+| # | Line | Comment | Disposition | What changed |
+|---|---|---|---|---|
+| 1 | 21 | "recall should return matched content, not the entire content but a small part of it" | Accept | §5.4 defines the new `loci_recall` line: cosine, topic, project, `created_at` and an excerpt of at most 240 characters; segment LC.1 (§7) builds it in loci with no mem-core change; the briefing (§4.3) and the skills (§3) read the excerpt; a highlighted excerpt through FTS5 `snippet()` is a mem-core follow-up (§9.3) |
+| 2 | 24 | "return the topic and created_at so the agent knows where and when the memory was created" | Accept | `topic`, `project` and `created_at` on every hit, taken from `find_memory` and the topic table (§5.4); the briefing shows topic and date (§4.3); `loci-recall` tells the model how to read them (§3.2); §0 item 4 and §9.3 updated |
+| 3 | 26 | "I wonder if a 90% cosine similarity would make it the exact same or close enough" | Accept as an addition; the content hash stays the exact test | §5.5: cosine at or above 0.90 marks a near-duplicate, with a correction exception; `cos=` on every recalled hit (§5.4, LC.1); the extraction validator and `loci-store` apply the rule (§4.4, §3.6); probes in §2.6 with the measured values, the 1.0 question and its batch caveat, and the correction case |
+| 4 | 30 | "a loci, store and recall skill; loci could reference the other two; the user can explicitly invoke store and recall" | Accept | §3 rewritten for three skills with description routing and `/skill:loci-store <text>` and `/skill:loci-recall <topic>` invocation; LS.1 is three runs of two files or fewer (§7) |
+| 5 | 52 | "build skills general: use `npx skills` to install and manage skills across agents" | Accept | §3.1: the CLI's Pi support, the format and location match, the install command, and what changes for activation (§8); the skills keep agent-neutral rules with one "Calling the tools (pi)" section; probes of the CLI in §2.6; the extension stays pi-only |
+| 6 | 226 | "Should this be in a different repo? Or this repo is good? Also mention what this extension would look like? Will it have a UI?" | Answered; recommended to keep it in this repository | §4.1 compares three placements and names the conditions for a move; it lists the files and their size, and states that there is no UI beyond a status line, slash commands and the briefing |
+
+Sources for the `skills` CLI, read on 2026-12-22: repository and README at https://github.com/vercel-labs/skills, agent table and compatibility matrix at https://github.com/vercel-labs/skills/blob/main/docs/agents.md, skill format and discovery at https://github.com/vercel-labs/skills/blob/main/docs/creating-skills.md, commands and lock files at https://github.com/vercel-labs/skills/blob/main/docs/commands.md, and the Agent Skills specification at https://agentskills.io.
