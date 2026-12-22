@@ -9,11 +9,28 @@
  * output, and nothing here opens a dialog (RPC sessions under Orca cannot
  * answer prompts).
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import { LociClient, parseRecallHits } from "./loci-client.ts";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+  acquireLock,
+  buildTranscriptSlice,
+  countTextMessages,
+  EXTRACT_SYSTEM_PROMPT,
+  extractorInput,
+  flushQueue,
+  harvestCompactionItems,
+  parseExtractJson,
+  projectSlug,
+  releaseLock,
+  validateAndEnqueue,
+  type FlushResult,
+} from "./extract.ts";
+import { redact } from "./guard.ts";
+import { LociClient, parseRecallHits, type LociCallResult } from "./loci-client.ts";
 
 export const BRIEF_ENTRY_TYPE = "loci-memory-brief";
 export const EXTRACT_ENTRY_TYPE = "loci-memory-extract";
@@ -26,8 +43,8 @@ const BRIEF_FRAME_OPEN =
 const BRIEF_FRAME_CLOSE =
   "Save rule: one fact per save, at most 400 characters, starting with a " +
   "type tag ([decision], [preference], [ops-fact], [project-state], " +
-  "[how-to], [hypothesis]), self-contained, never secrets. Use the " +
-  "loci-store skill to save.";
+  "[how-to], [hypothesis]), self-contained, never secrets.\n" +
+  "Use the loci-store skill to save.";
 
 const STOPWORDS = new Set([
   "about", "above", "after", "again", "all", "also", "any", "because",
@@ -190,16 +207,85 @@ function composeBrief(
   return text.length > config.briefChars ? text.slice(0, config.briefChars) : text;
 }
 
+/** Entries after the extraction point on the active branch (§4.4). */
+function entriesAfter(
+  entries: Array<Record<string, unknown>>,
+  pointId: string | null,
+): Array<Record<string, unknown>> {
+  if (!pointId) return entries;
+  const index = entries.findIndex((entry) => entry && entry.id === pointId);
+  return index >= 0 ? entries.slice(index + 1) : entries;
+}
+
+/**
+ * Project name of a session directory (§3.5): the repository name, which is
+ * the same for every worktree of a repository (`loci`), or the directory
+ * name when the directory is not a git checkout. Bounded at two seconds.
+ */
+function detectProject(cwd: string): string {
+  try {
+    const commonDir = execFileSync("git", ["-C", cwd, "rev-parse", "--git-common-dir"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!commonDir) return basename(cwd);
+    return basename(dirname(resolve(cwd, commonDir)));
+  } catch {
+    return basename(cwd);
+  }
+}
+
+/**
+ * Rule texts an extracted item must not repeat (§4.4 step 3): the session's
+ * system prompt, which carries the skills' descriptions and the owner's
+ * standing instructions. Empty when pi does not expose it.
+ */
+function systemPromptTexts(ctx: ExtensionContext): string[] {
+  try {
+    const prompt = ctx.getSystemPrompt?.();
+    return typeof prompt === "string" && prompt ? [prompt] : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The active branch of the session tree; abandoned branches are other histories. */
+function branchEntries(ctx: ExtensionContext): Array<Record<string, unknown>> {
+  try {
+    return (ctx.sessionManager?.getBranch?.() ?? []) as Array<Record<string, unknown>>;
+  } catch {
+    return [];
+  }
+}
+
+function leafId(ctx: ExtensionContext): string | null {
+  try {
+    return ctx.sessionManager?.getLeafId?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+type SettableCtx = { hasUI?: boolean; ui?: { setStatus?: (k: string, v: string | undefined) => void } };
+
 export default function (pi: ExtensionAPI) {
   const S = {
     config: null as MemoryConfig | null,
     client: null as LociClient | null,
     sessionId: "",
+    project: "",
+    projectDenied: false,
     briefedIds: new Set<string>(),
-    lastExtractPoint: 0,
+    /** Entry id of the last extraction point on the branch; null when none. */
+    lastExtractPoint: null as string | null,
     lastExtractTime: 0,
     lastError: "",
     inFlight: null as Promise<void> | null,
+    /** Epoch (ms) at which the in-flight extraction gives up. */
+    inFlightDeadline: 0,
+    /** Flushes run one at a time: drain, after extraction, harvest, shutdown. */
+    flushChain: Promise.resolve() as Promise<unknown>,
     shutdownDone: false,
     savingDisabled: false,
   };
@@ -213,12 +299,27 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  const setStatus = (ctx: { hasUI?: boolean; ui?: { setStatus?: (k: string, v: string) => void } }, text: string): void => {
+  const setStatus = (ctx: SettableCtx, text: string | undefined): void => {
     try {
       if (ctx.hasUI) ctx.ui?.setStatus?.(STATUS_KEY, text);
     } catch {
       // status is best effort
     }
+  };
+
+  const refreshStatus = (ctx: SettableCtx): void => {
+    const mode = S.config?.hooks ?? "off";
+    setStatus(ctx, `loci-memory: ${mode} · ${queueLength()} queued`);
+  };
+
+  /** Queue a flush behind the ones already queued; each gets its own bound. */
+  const enqueueFlush = (stateDir: string, deadlineMs?: number): Promise<FlushResult> => {
+    const run = S.flushChain.then(() => flushQueue(S.client, stateDir, { log, deadlineMs }));
+    S.flushChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   };
 
   const queueLength = (): number => {
@@ -262,6 +363,11 @@ export default function (pi: ExtensionAPI) {
       log(`state dir unavailable: ${String(err)}`);
     }
 
+    // Project of the session (§3.5): the lowercase directory name.
+    S.project = projectSlug(detectProject(ctx.cwd || process.cwd()));
+    S.projectDenied = config.projectDeny.includes(S.project);
+    if (S.projectDenied) log(`project ${S.project} is on LOCI_MEMORY_PROJECT_DENY: no briefing, no extraction`);
+
     // Private loci client (§5.2 wire B).
     S.client = new LociClient({
       mcpJson: config.mcpJson,
@@ -269,7 +375,7 @@ export default function (pi: ExtensionAPI) {
       onStderr: (chunk) => {
         for (const line of chunk.split("\n")) {
           const trimmed = line.trim();
-          if (!trimmed || /^[│╭╰─▄▀█┌┐└┘\s]+$/.test(trimmed) || /^│.*│$/.test(trimmed)) continue; // banner art
+          if (!trimmed || !/[A-Za-z0-9]/.test(trimmed) || /^│.*│$/.test(trimmed)) continue; // banner art
           log(`loci-server: ${trimmed.slice(0, 200)}`);
         }
       },
@@ -281,24 +387,37 @@ export default function (pi: ExtensionAPI) {
       S.client.disable();
     }
 
-    // Rebuild state from the active branch (§4.2).
+    // Rebuild state from the active branch (§4.2): briefed ids and the
+    // latest extraction point.
     try {
-      for (const entry of ctx.sessionManager?.getEntries?.() ?? []) {
-        if (entry?.type === "custom_message" && entry.customType === BRIEF_ENTRY_TYPE) {
-          const ids = entry.details?.ids;
+      for (const entry of branchEntries(ctx)) {
+        if (entry.type === "custom_message" && entry.customType === BRIEF_ENTRY_TYPE) {
+          const ids = (entry.details as { ids?: unknown } | undefined)?.ids;
           if (Array.isArray(ids)) {
             for (const id of ids) S.briefedIds.add(String(id));
           }
         }
-        if (entry?.type === "custom" && entry.customType === EXTRACT_ENTRY_TYPE && typeof entry.data?.at === "number") {
-          S.lastExtractPoint = Math.max(S.lastExtractPoint, entry.data.at);
+        if (entry.type === "custom" && entry.customType === EXTRACT_ENTRY_TYPE) {
+          const data = entry.data as { at?: unknown; time?: unknown } | undefined;
+          if (typeof data?.at === "string") S.lastExtractPoint = data.at;
+          if (typeof data?.time === "number") S.lastExtractTime = data.time;
         }
       }
     } catch (err) {
       log(`state rebuild failed: ${String(err)}`);
     }
 
-    setStatus(ctx, `loci-memory: ${config.hooks} · ${queueLength()} queued`);
+    // Drain the queue left behind by an earlier session (§4.2). Detached:
+    // session_start must not block on it.
+    if (!S.savingDisabled && !S.projectDenied) {
+      enqueueFlush(config.stateDir)
+        .then((r) => {
+          if (r.saved.length > 0) log(`drain saved ${r.saved.map((id) => id.slice(0, 8)).join(",")} from an earlier session`);
+        })
+        .catch((err) => log(`drain failed ${String(err)}`));
+    }
+
+    refreshStatus(ctx);
    } catch (err) {
     S.lastError = String(err);
     log(`session_start failed ${String(err)}`);
@@ -329,7 +448,11 @@ export default function (pi: ExtensionAPI) {
       }
 
       const started = Date.now();
-      const project = basename(process.cwd());
+      if (S.projectDenied) {
+        log("brief skipped project_denied");
+        return undefined;
+      }
+      const project = S.project || projectSlug(detectProject(ctx.cwd || process.cwd()));
       let query = sanitizePrompt(event.prompt.slice(0, 400));
       // Resumed sessions: prepend the latest ## Goal line when present.
       try {
@@ -383,7 +506,7 @@ export default function (pi: ExtensionAPI) {
         .map((hit) => hit.memoryId);
       for (const id of briefed) S.briefedIds.add(id);
       log(`brief ${Date.now() - started}ms ${briefed.length} ${text.length}`);
-      setStatus(ctx, `loci-memory: ${config.hooks} · ${queueLength()} queued`);
+      refreshStatus(ctx);
       // The briefed ids travel in details: session-format.md:187 keeps them
       // out of the LLM context, and session_start rebuilds the dedupe set
       // from them — one session entry per briefing, as the gate expects.
@@ -402,17 +525,223 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  // -- shutdown --------------------------------------------------------------
+  // -- extraction (§4.4) -----------------------------------------------------
 
-  pi.on("session_shutdown", async (_event, ctx) => {
+  /** A loci call with the one respawn of §4.8; rejects when that is spent. */
+  const callLoci = async (name: string, args: Record<string, unknown>): Promise<LociCallResult> => {
+    const client = S.client;
+    if (!client) throw new Error("loci client unavailable");
+    try {
+      return await client.callTool(name, args);
+    } catch (err) {
+      const back = await client.respawn();
+      if (!back) throw err;
+      log(`loci client respawned after: ${String(err)}`);
+      return client.callTool(name, args);
+    }
+  };
+
+  /** The private client as the pipeline sees it: with the respawn on failure. */
+  const pipelineClient = (): LociClient | null =>
+    S.client && S.client.isReady()
+      ? ({ isReady: () => S.client?.isReady() ?? false, callTool: callLoci } as unknown as LociClient)
+      : null;
+
+  /** Shared settings of the validation pipeline (§4.4 steps 4 to 6). */
+  const pipelineDeps = (ctx: ExtensionContext, extractor: string, deadlineMs?: number) => {
+    const config = S.config!;
+    return {
+      knownTexts: systemPromptTexts(ctx),
+      client: pipelineClient(),
+      stateDir: config.stateDir,
+      sessionId: S.sessionId,
+      project: S.project,
+      extractor,
+      threshold: config.nearDupCos,
+      maxItems: config.extractMaxCands,
+      log,
+      deadlineMs,
+    };
+  };
+
+  const extractionAllowed = (): boolean => {
+    const config = S.config;
+    return Boolean(config && !S.savingDisabled && !S.projectDenied && (config.hooks === "all" || config.hooks === "extract"));
+  };
+
+  /**
+   * One extraction: the transcript slice, redaction, the nested model call
+   * with its own bound, validation steps 1 to 6, the flush, and the
+   * extraction-point entry. Started detached by agent_settled and never
+   * awaited by a handler (§0 item 7).
+   */
+  const runExtraction = async (ctx: ExtensionContext, pointId: string, entries: Array<Record<string, unknown>>): Promise<void> => {
+    const config = S.config;
+    if (!config) return;
+    const deadline = Date.now() + config.extractTimeoutS * 1000;
+    S.inFlightDeadline = deadline;
+    try {
+      log(`extract start ${S.sessionId}`);
+      const transcript = redact(
+        buildTranscriptSlice(entriesAfter(entries, S.lastExtractPoint), {
+          includeTools: config.extractTools,
+          maxChars: config.extractInputChars,
+        }),
+      );
+      if (!transcript) {
+        log("extract skipped empty_slice");
+        return;
+      }
+      const slash = config.extractor.indexOf("/");
+      const provider = slash > 0 ? config.extractor.slice(0, slash) : "";
+      const modelId = slash > 0 ? config.extractor.slice(slash + 1) : "";
+      const model = modelId ? ctx.modelRegistry.find(provider, modelId) : undefined;
+      if (!model) {
+        log(`extract model_missing ${config.extractor}`);
+        return;
+      }
+      if (!ctx.modelRegistry.hasConfiguredAuth(model)) {
+        log(`extract model_no_auth ${config.extractor}`);
+        return;
+      }
+      // temperature 0: the same slice gives the same items, run to run.
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
+      const started = Date.now();
+      let response: Awaited<ReturnType<ExtensionContext["modelRegistry"]["complete"]>>;
+      try {
+        response = await ctx.modelRegistry.complete(
+          model,
+          {
+            systemPrompt: EXTRACT_SYSTEM_PROMPT,
+            messages: [{ role: "user", content: [{ type: "text", text: extractorInput(S.project, transcript) }], timestamp: Date.now() }],
+          },
+          { maxTokens: 1500, temperature: 0, signal: controller.signal, cacheRetention: "none", sessionId: S.sessionId || randomUUID() },
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+      log(`extract model ${config.extractor} ${Date.now() - started}ms`);
+      const stopReason = (response as { stopReason?: string }).stopReason;
+      if (stopReason === "error" || stopReason === "aborted") {
+        log(`extract model_${stopReason} ${(response as { errorMessage?: string }).errorMessage ?? ""}`.trim());
+        return;
+      }
+      const output = response.content
+        .filter((block): block is { type: "text"; text: string } => block.type === "text")
+        .map((block) => block.text)
+        .join("\n");
+      const parsed = parseExtractJson(output);
+      if (!parsed) {
+        log("extract invalid_json"); // step 1: no retry in this idle window
+        return;
+      }
+      log(`extract candidates ${parsed.length}`);
+      const result = await validateAndEnqueue(parsed, pipelineDeps(ctx, config.extractor, deadline));
+      log(`extract dropped ${result.dropped}`);
+      const flushed = await enqueueFlush(config.stateDir);
+      log(`extract saved ${flushed.saved.map((id) => id.slice(0, 8)).join(",") || "-"}`);
+      // The extraction point on the branch (§4.4): a later session re-reads from here.
+      S.lastExtractPoint = pointId;
+      pi.appendEntry(EXTRACT_ENTRY_TYPE, {
+        at: pointId,
+        time: Date.now(),
+        extractor: config.extractor,
+        saved: flushed.saved,
+        queued: result.queued.length,
+        dropped: result.dropped,
+      });
+      log("extract done");
+    } catch (err) {
+      S.lastError = String(err);
+      log(`extract failed ${String(err)}`);
+    }
+  };
+
+  pi.on("agent_settled", async (_event, ctx) => {
+    try {
+      if (!extractionAllowed() || S.inFlight) return;
+      const config = S.config!;
+      if (config.extractor === "none") return; // compaction harvest only (§4.7)
+      if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
+      if (Date.now() - S.lastExtractTime < config.extractIntervalS * 1000) return;
+      const entries = branchEntries(ctx);
+      const pointId = leafId(ctx);
+      if (!pointId) return;
+      if (countTextMessages(entriesAfter(entries, S.lastExtractPoint)) < config.extractMinMsgs) return;
+      if (!acquireLock(config.stateDir)) {
+        log("extract skipped lock_held");
+        return;
+      }
+      // The throttle counts this window even when the call fails (§4.8).
+      S.lastExtractTime = Date.now();
+      // Detached: an awaited agent_settled handler delays the host's settled signal.
+      const task = runExtraction(ctx, pointId, entries)
+        .catch((err) => log(`extract crashed ${String(err)}`))
+        .finally(() => {
+          S.inFlight = null;
+          S.inFlightDeadline = 0;
+          releaseLock(config.stateDir);
+          refreshStatus(ctx);
+        });
+      S.inFlight = task;
+      void task;
+    } catch (err) {
+      log(`agent_settled failed ${String(err)}`);
+    }
+  });
+
+  // -- compaction harvest (§4.2, §4.4) ---------------------------------------
+
+  pi.on("session_compact", async (event, ctx) => {
+    try {
+      if (event.fromExtension || !extractionAllowed()) return;
+      const config = S.config!;
+      const items = harvestCompactionItems(event.compactionEntry?.summary);
+      if (items.length === 0) return;
+      log(`harvest candidates ${items.length}`);
+      // Detached and bounded (§4.2: 5 s): a retried run may follow the compaction at once.
+      void validateAndEnqueue(items, pipelineDeps(ctx, "compaction", Date.now() + 5000))
+        .then(async (result) => {
+          log(`harvest dropped ${result.dropped}`);
+          const flushed = await enqueueFlush(config.stateDir);
+          log(`harvest saved ${flushed.saved.map((id) => id.slice(0, 8)).join(",") || "-"}`);
+          refreshStatus(ctx);
+        })
+        .catch((err) => log(`harvest failed ${String(err)}`));
+    } catch (err) {
+      log(`session_compact failed ${String(err)}`);
+    }
+  });
+
+  pi.on("session_shutdown", async (event, ctx) => {
     if (S.shutdownDone) return; // idempotent (§4.2)
     S.shutdownDone = true;
+    const config = S.config;
     try {
-      // LS.3: wait for an in-flight extraction, then flush the queue.
-      S.client?.close();
-      setStatus(ctx, "loci-memory: off");
+      log(`shutdown ${event.reason}`);
+      // An extraction in flight keeps its own deadline; no model call starts here.
+      const flight = S.inFlight;
+      if (flight && config) {
+        const waitMs = Math.max(0, S.inFlightDeadline - Date.now()) + 1000;
+        await withTimeout(Promise.allSettled([flight]), waitMs).catch(() =>
+          log(`shutdown: extraction still running after ${waitMs}ms; its queue lines stay on disk`),
+        );
+      }
+      // Flush what is on disk, bounded. Skipped while an extraction still runs:
+      // it flushes its own lines, and two flushes must not interleave.
+      if (config && !S.savingDisabled && !S.projectDenied && !S.inFlight) {
+        const budgetMs = (config.shutdownFlushS + 1) * 1000;
+        await withTimeout(enqueueFlush(config.stateDir, config.shutdownFlushS * 1000), budgetMs).catch((err) =>
+          log(`shutdown flush incomplete: ${String(err)}`),
+        );
+      }
     } catch (err) {
       log(`shutdown failed ${String(err)}`);
+    } finally {
+      S.client?.close();
+      S.client = null;
+      setStatus(ctx, undefined);
     }
   });
 }
