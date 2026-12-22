@@ -851,9 +851,19 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         // A mode change needs the client session_start built; in off mode the
-        // extension never started, so the mode lives in config.json for the next session.
+        // extension never started. The toggle is still persisted to config.json
+        // (§4.7) and applies from the next session.
         if (!S.client) {
-          notify(ctx, `loci-memory: the extension is off (mode=${config.hooks}); restart the session to change the mode`);
+          config.hooks = mode;
+          let persisted = true;
+          try {
+            persistHooksMode({ ...config, hooks: mode });
+          } catch (err) {
+            persisted = false;
+            log(`config.json write failed: ${String(err)}`);
+          }
+          const where = persisted ? " (saved to config.json)" : " (config.json write failed)";
+          notify(ctx, `loci-memory: mode=${mode} applies from the next session${where}`);
           return;
         }
         config.hooks = mode;
