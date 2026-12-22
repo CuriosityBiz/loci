@@ -40,7 +40,7 @@ def loci_command() -> tuple[list[str], dict[str, str], str | None]:
         env = {str(k): str(v) for k, v in (entry.get("env") or {}).items()}
         cwd = entry.get("cwd")
         cwd = str(cwd) if cwd else None
-    except (OSError, KeyError, TypeError, ValueError):
+    except OSError, KeyError, TypeError, ValueError:
         command = ["uv", "run", "--project", str(LOCI_REPO), "loci"]
         env = {"DYNACONF_ACTIVE_PRESET": "lemonade-embed"}
         cwd = str(LOCI_CWD)
@@ -104,7 +104,7 @@ class LociStdio:
             if self._proc.stdin:
                 self._proc.stdin.close()
             self._proc.wait(timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             self._proc.kill()
 
     def __enter__(self) -> LociStdio:

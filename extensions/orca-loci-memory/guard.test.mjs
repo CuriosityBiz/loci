@@ -1,6 +1,6 @@
 // guard.test.mjs — the secret gate of orca-loci-memory under the Node test runner.
 //
-// Plan 2026-12-22 §4.6, §7 LS.4: 20 fixtures, 12 that must block and 8 that
+// Plan 2026-12-22 §4.6, §7 LS.4: 28 fixtures, 19 that must block and 9 that
 // must pass. Run: node --test extensions/orca-loci-memory/guard.test.mjs
 // guard.ts is erasable TypeScript only, so Node 22.18+ loads it directly.
 import assert from "node:assert/strict";
@@ -22,6 +22,16 @@ const BLOCKED = [
   ["url-credentials", "postgres://deploy:secretpw@db.internal.example.com/loci"],
   ["jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"],
   ["high-entropy", "the activation code x7Hq2Lp9Rt4Vw8Zn3Kd6Mb1Qy5Ce0FgHu arrived by mail"],
+  // Assignment forms with a name prefix (review rung, glm-5.4): the old `\b`
+  // let these through unredacted.
+  ["credential-assignment", "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
+  ["credential-assignment", "DATABASE_PASSWORD=hunter2secret"],
+  ["credential-assignment", "SECRET_KEY=abc123defghi"],
+  ["credential-assignment", "MY_API_KEY=abcdefghijklmnopqrstuvwx"],
+  ["credential-assignment", "MAIL_PASSWORD: hunter2secret"],
+  // URL credentials: the empty-user Redis form and a capitalised scheme.
+  ["url-credentials", "redis://:pw@cache.internal:6379/0"],
+  ["url-credentials", "Postgres://deploy:secretpw@db/x"],
 ];
 
 /** Text that carries no secret: paths, hashes, ids, a host with a port, a save. */
@@ -34,10 +44,11 @@ const ALLOWED = [
   "branch nkanish2002/finish-ls2-ls3 at d379f7a",
   "[ops-fact] The retry knob for the e2e harness is 3 attempts (E2E-7f3a).",
   "LOCI_MEMORY_HOOKS=all LOCI_MEMORY_EXTRACT_TOOLS=off LOCI_MEMORY_EXTRACT_TIMEOUT_S=45",
+  "A TypeScript lecture notes that API_KEY=undefined and apiKey: undefined are placeholder values, not secrets",
 ];
 
-test("12 secret fixtures are each found and named by family", () => {
-  assert.equal(BLOCKED.length, 12);
+test("19 secret fixtures are each found and named by family", () => {
+  assert.equal(BLOCKED.length, 19);
   for (const [kind, text] of BLOCKED) {
     const found = findSecret(text);
     assert.ok(found, `not found in: ${text}`);
@@ -45,8 +56,8 @@ test("12 secret fixtures are each found and named by family", () => {
   }
 });
 
-test("8 harmless fixtures pass", () => {
-  assert.equal(ALLOWED.length, 8);
+test("9 harmless fixtures pass", () => {
+  assert.equal(ALLOWED.length, 9);
   for (const text of ALLOWED) assert.equal(findSecret(text), null, text);
 });
 
@@ -87,4 +98,28 @@ test("the save gate fails closed: text it cannot check is blocked", () => {
   assert.equal(saveGateDecision(undefined).block, true);
   assert.equal(saveGateDecision(42).block, true);
   assert.equal(saveGateDecision(null).block, true);
+});
+
+test("assignment-form credentials block, and redact hides the value", () => {
+  const forms = [
+    ["AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"],
+    ["DATABASE_PASSWORD=hunter2secret", "hunter2secret"],
+    ["SECRET_KEY=abc123defghi", "abc123defghi"],
+    ["MY_API_KEY=abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwx"],
+    ["MAIL_PASSWORD: hunter2secret", "hunter2secret"],
+  ];
+  for (const [text, value] of forms) {
+    assert.equal(findSecret(text)?.kind, "credential-assignment", text);
+    const decision = saveGateDecision(text);
+    assert.equal(decision.block, true, text);
+    assert.match(decision.reason, /credential-assignment found/);
+    assert.ok(!decision.reason?.includes(value), `reason leaks the value: ${text}`);
+    assert.equal(redact(text), "[redacted:credential-assignment]", text);
+  }
+});
+
+test("placeholder assignment values are not secrets", () => {
+  for (const text of ["API_KEY=undefined", "DATABASE_PASSWORD: null", "SECRET_KEY=false", "MY_API_KEY = none"]) {
+    assert.equal(findSecret(text), null, text);
+  }
 });

@@ -27,10 +27,19 @@ export const SECRET_PATTERNS: SecretPattern[] = [
   },
   {
     kind: "credential-assignment",
-    re: /\b(?:api[_-]?key|apikey|token|password|passwd|secret|access[_-]?key)\s*[=:]\s*["']?[^\s"',;]{6,}/i,
+    // `\b` failed when a prefix preceded the keyword (`_` is a word char), so
+    // AWS_SECRET_ACCESS_KEY=<value> passed unredacted (review rung, glm-5.4).
+    // A lookbehind that excludes alphanumerics replaces it, a prefix group
+    // consumes the whole identifier run so redact() hides name and value
+    // together (no remnant for the entropy scan to re-flag), and the name set
+    // gains the reviewer's additions. Placeholder values are not secrets: a
+    // TypeScript lecture writes API_KEY=undefined, and that has to pass.
+    re: /(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|apikey|token|password|passwd|passphrase|secret(?:[_-]?key)?|private[_-]?key|access[_-]?key|account[_-]?key)\s*[=:]\s*["']?(?!(?:undefined|null|true|false|none)\b)[^\s"',;]{6,}/i,
   },
   { kind: "bearer", re: /\bauthorization:\s*bearer\s*[A-Za-z0-9._~+/=-]{8,}/i },
-  { kind: "url-credentials", re: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/ },
+  // The optional user part catches the usual Redis form redis://:pw@host, and
+  // the i flag catches capitalised schemes (review rung, glm-5.4).
+  { kind: "url-credentials", re: /\b[a-z][a-z0-9+.-]*:\/\/(?:[^/\s:@]+)?:[^/\s@]+@/i },
   {
     kind: "jwt",
     re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
