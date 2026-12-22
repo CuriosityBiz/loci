@@ -6,7 +6,7 @@
 // node --test extensions/orca-loci-memory/extract.test.mjs
 // extract.ts is erasable TypeScript only, so Node 22.18+ loads it directly.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -314,6 +314,31 @@ test("flushQueue honours its deadline and leaves the rest queued", async () => {
   assert.deepEqual(result.saved, []);
   assert.equal(result.kept, 3);
   assert.equal(readQueue(dir).length, 3);
+});
+
+test("flushQueue keeps a line appended while its saves run (merge, no lost append)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  appendQueueLine(dir, queuedLine({ text: "[decision] saves at once" }));
+  appendQueueLine(dir, queuedLine({ text: "[ops-fact] errors out" }));
+  const client = {
+    isReady: () => true,
+    async callTool(_name, args) {
+      // Another session's extraction appends to the shared queue between
+      // the flush's snapshot read and its rewrites.
+      if (String(args.content).includes("saves at once")) {
+        appendQueueLine(dir, queuedLine({ text: "[ops-fact] appended while flushing" }));
+        return { text: `${"b".repeat(64)}\n`, isError: false };
+      }
+      return { text: "error: embedding unavailable", isError: true };
+    },
+  };
+  const result = await flushQueue(client, dir, {});
+  assert.deepEqual(result.saved, ["b".repeat(64)]);
+  const left = readQueue(dir).map((line) => line.text);
+  assert.ok(left.includes("[ops-fact] appended while flushing"), left);
+  assert.ok(left.includes("[ops-fact] errors out"), left);
+  assert.ok(!left.includes("[decision] saves at once"), left);
+  assert.ok(!existsSync(join(dir, "pending.jsonl.tmp")), "the temp file must be renamed away");
 });
 
 test("isMemoryIdList accepts hex ids and rejects prose", () => {

@@ -11,6 +11,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -422,9 +423,50 @@ export function readQueue(stateDir: string): QueueLine[] {
   return lines;
 }
 
-export function rewriteQueue(stateDir: string, lines: QueueLine[]): void {
+function rewriteQueue(stateDir: string, lines: QueueLine[]): void {
+  // Temp file + rename: a rewrite killed mid-write cannot truncate
+  // pending.jsonl, so the SIGKILL recovery of §4.2 still finds a complete
+  // queue to drain.
   const body = lines.map((line) => JSON.stringify(line)).join("\n");
-  writeFileSync(pendingFile(stateDir), body ? `${body}\n` : "");
+  const tmp = `${pendingFile(stateDir)}.tmp`;
+  writeFileSync(tmp, body ? `${body}\n` : "");
+  renameSync(tmp, pendingFile(stateDir));
+}
+
+/**
+ * Identity of a queued line for merge purposes: everything but `attempts`,
+ * which the flush raises on its own snapshot and writes back.
+ */
+function lineSig(line: QueueLine): string {
+  const { attempts: _attempts, ...rest } = line;
+  return JSON.stringify(rest);
+}
+
+/**
+ * Rewrite pending.jsonl without the lines this flush resolved, merged into a
+ * fresh re-read of the file: lines appended while the flush's saves ran (its
+ * snapshot predates them) survive, and lines the flush resolved are dropped
+ * even though the re-read still holds them. The read-modify-write is one
+ * synchronous block, so it never interleaves with this process's appends.
+ */
+function rewriteQueueMerged(stateDir: string, kept: QueueLine[], resolved: Set<string>): void {
+  const fresh = readQueue(stateDir);
+  const merged: QueueLine[] = [];
+  const seen = new Set<string>();
+  for (const line of kept) {
+    const sig = lineSig(line);
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      merged.push(line);
+    }
+  }
+  for (const line of fresh) {
+    const sig = lineSig(line);
+    if (seen.has(sig) || resolved.has(sig)) continue;
+    seen.add(sig);
+    merged.push(line);
+  }
+  rewriteQueue(stateDir, merged);
 }
 
 export function appendQueueLine(stateDir: string, line: QueueLine): void {
@@ -465,7 +507,9 @@ export async function flushQueue(
   const result: FlushResult = { saved: [], kept: 0, failed: 0 };
   if (!client || !client.isReady()) return result;
   const deadline = opts.deadlineMs !== undefined ? Date.now() + opts.deadlineMs : Number.POSITIVE_INFINITY;
-  let lines = readQueue(stateDir);
+  /** Signatures of lines this flush resolved; every rewrite subtracts them. */
+  const resolved = new Set<string>();
+  const lines = readQueue(stateDir);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (Date.now() > deadline) {
@@ -493,12 +537,14 @@ export async function flushQueue(
       opts.log?.(`extract save failed: ${String(err)}`);
     }
     if (outcome === "saved") {
+      resolved.add(lineSig(line));
       lines.splice(i, 1);
       i -= 1;
     } else {
       line.attempts += 1;
       if (line.attempts >= 3) {
         outcome = "failed";
+        resolved.add(lineSig(line));
         appendJsonl(join(stateDir, "failed.jsonl"), { ...line, failed_at: new Date().toISOString() });
         lines.splice(i, 1);
         i -= 1;
@@ -506,10 +552,10 @@ export async function flushQueue(
       } else {
         result.kept += 1;
       }
-      rewriteQueue(stateDir, lines);
+      rewriteQueueMerged(stateDir, lines, resolved);
     }
   }
-  if (lines.length > 0 || result.saved.length > 0) rewriteQueue(stateDir, lines);
+  if (lines.length > 0 || result.saved.length > 0) rewriteQueueMerged(stateDir, lines, resolved);
   return result;
 }
 
