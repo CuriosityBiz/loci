@@ -57,16 +57,21 @@ model being asked to manage memory:
   negation saves as a correction), queues it on disk and saves it through a
   private stdio connection to loci. pi's own compaction summaries are
   harvested the same way without a model call.
-- **Secret gate.** Every `mcp__loci__loci_save` call passes a `tool_call`
+- **Secret gate.** Every `mcp__loci__loci_save` call in a session with hooks
+  enabled (the default for tui and rpc runs; headless and `off` sessions have
+  no hook) passes a `tool_call`
   gate: content matching a secret pattern (key blocks, token prefixes,
   credential assignments, JWT and high-entropy shapes) is blocked, and
   saves over 4000 characters are refused. The gate fails closed. The gate
   also runs on extractor candidates before they reach the queue.
 - **Queue and shutdown.** Learnings land in `pending.jsonl` first and are
-  flushed to loci from there; a crash or SIGKILL mid-extraction loses
-  nothing because the next session start drains the queue. Shutdown waits
-  only for an in-flight extraction, then flushes; extraction never starts
-  at shutdown.
+  flushed to loci from there; a crash or SIGKILL does not lose what the
+  queue already holds — the next session start drains it (queue rewrites
+  are temp-file + rename and merge into a fresh re-read, so a killed flush
+  or a concurrent extraction cannot drop lines). A run killed before it
+  queued anything leaves its candidates to a later session's extraction.
+  Shutdown waits only for an in-flight extraction, then flushes;
+  extraction never starts at shutdown.
 
 State lives under `LOCI_MEMORY_DIR` (default `~/.local/share/loci/pi-hooks`):
 `pending.jsonl`, `saved.jsonl`, `failed.jsonl`, `extract.lock`, `hook.log`

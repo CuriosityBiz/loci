@@ -216,7 +216,27 @@ def learn_in_session(session_dir: Path, db: Path, state_dir: Path, mark: str) ->
         if found is not None:
             return found
     pytest.fail(
-        f"no memory holding {mark} after two sessions; hook.log:\n{hook_log(state_dir)}"
+        f"no memory holding {mark} after four sessions "
+        f"(hook.log:\n{hook_log(state_dir)})"
+    )
+
+
+def enqueue_queue_line(state_dir: Path, line: dict) -> None:
+    """Append one pending line through the extension's own queue helper
+    (`appendQueueLine` in extract.ts), the same append the extraction
+    pipeline makes, instead of hand-writing the file."""
+    script = (
+        "import { appendQueueLine } from "
+        f"{json.dumps(str(EXTENSION / 'extract.ts'))};\n"
+        f"appendQueueLine({json.dumps(str(state_dir))}, JSON.parse(process.argv[1]));"
+    )
+    subprocess.run(
+        ["node", "--experimental-strip-types", "-e", script, "--", json.dumps(line)],
+        cwd=REPO,
+        check=True,
+        timeout=60,
+        capture_output=True,
+        text=True,
     )
 
 
@@ -328,22 +348,20 @@ def test_kill_during_extraction_leaves_nothing_lost(tmp_path: Path) -> None:
     )
 
     # What a kill a moment later leaves behind: a line the extraction had
-    # already written to the queue and not yet saved.
-    (state_dir / "pending.jsonl").write_text(
-        json.dumps(
-            {
-                "ts": "2026-12-22T00:00:00.000Z",
-                "session": "killed-session",
-                "project": "loci",
-                "type": "decision",
-                "text": (
-                    f"[decision] The deploy retry count is 3, nonce {leftover_mark}."
-                ),
-                "source_uri": "loci:///pi/loci/decision",
-                "attempts": 0,
-            }
-        )
-        + "\n"
+    # already written to the queue and not yet saved — appended through the
+    # extension's own queue helper, with the fields the pipeline writes.
+    enqueue_queue_line(
+        state_dir,
+        {
+            "ts": "2026-12-22T00:00:00.000Z",
+            "session": "killed-session",
+            "project": "loci",
+            "type": "decision",
+            "text": (f"[decision] The deploy retry count is 3, nonce {leftover_mark}."),
+            "source_uri": "loci:///pi/loci/decision",
+            "attempts": 0,
+            "extractor": MODEL,
+        },
     )
 
     text = learn_in_session(session_dir, db, state_dir, killed_mark)
