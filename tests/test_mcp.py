@@ -1124,6 +1124,20 @@ def test_excerpt_window_holds_the_query_tokens() -> None:
     assert index + len(body) < len(content) and content[index + len(body)] == " "
 
 
+def test_excerpt_window_prefers_more_distinct_tokens() -> None:
+    """The window rule picks the most DISTINCT query tokens, not the
+    earliest match (LC.1 reviewer: discriminating test).
+
+    The early region holds only "alpha"; only a window over the later
+    "alpha beta" region holds two distinct query tokens, so it must win
+    even though an "alpha" match exists earlier.
+    """
+    content = "alpha " + "filler " * 50 + "alpha beta " + "filler " * 50
+    excerpt = _make_excerpt(content, _query_tokens("alpha beta"))
+    assert "beta" in excerpt  # absent from every early-window excerpt
+    assert len(excerpt) <= 240
+
+
 def test_recall_hit_header_fields_and_excerpt(tmp_db: Path) -> None:
     """LC.1: the hit header carries the §5.4 fields in order; short
     content becomes the whole excerpt line."""
