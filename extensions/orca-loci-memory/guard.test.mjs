@@ -94,6 +94,26 @@ test("the save gate blocks a secret carried in source_uri", () => {
   assert.match(decision.reason, /url-credentials found/);
 });
 
+test("the save gate scans the save-time taxonomy fields (item 33, F5)", () => {
+  // topic / category / subcategory are scanned like content and
+  // source_uri: a secret in any of them blocks with its kind named.
+  const topicHit = saveGateDecision("[decision] x", "loci:///pi/loci/decision", "api key sk-E2EFAKEKEY0123456789 for the sandbox");
+  assert.equal(topicHit.block, true);
+  assert.match(topicHit.reason, /token found/);
+  const categoryHit = saveGateDecision("[decision] x", undefined, undefined, "password=hunter2secret");
+  assert.equal(categoryHit.block, true);
+  assert.match(categoryHit.reason, /credential-assignment found/);
+  const subcategoryHit = saveGateDecision("[decision] x", undefined, undefined, undefined, "api key sk-E2EFAKEKEY0123456789");
+  assert.equal(subcategoryHit.block, true);
+  assert.match(subcategoryHit.reason, /token found/);
+  // Clean taxonomy fields pass, and the size cap still counts the
+  // content only — a long-but-clean topic never trips it.
+  const clean = saveGateDecision("[decision] x", "loci:///pi/loci/decision", "loci-decision", "ops", "vectors");
+  assert.deepEqual(clean, { block: false });
+  const longTopic = saveGateDecision("[decision] x", undefined, "t".repeat(500));
+  assert.deepEqual(longTopic, { block: false });
+});
+
 test("the save gate fails closed: text it cannot check is blocked", () => {
   assert.equal(saveGateDecision(undefined).block, true);
   assert.equal(saveGateDecision(42).block, true);

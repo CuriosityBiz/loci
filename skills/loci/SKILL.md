@@ -56,6 +56,11 @@ project=<project> created_at=<date>` with a short excerpt line under each;
   skip the save and name the existing id, unless the new text begins
   `Corrects earlier note:` or differs from the recalled excerpt in a number,
   a date, or a negation.
+- **Topic at save time.** A save may name a `topic` (and optional
+  `category` / `subcategory`); the topic is fixed at first save and never
+  renamed — an identical re-save keeps the first topic, and memories saved
+  before the taxonomy existed keep their original topic. The `loci-store`
+  skill carries the procedure.
 - **Never save** secrets and credentials, code that lives in git, transient
   output, conversation without a durable fact, speculation presented as
   fact, or private data the user did not put on the record for memory.

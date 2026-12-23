@@ -127,6 +127,19 @@ test("passesSecretGate rejects a secret in the text or the evidence", () => {
   assert.equal(passesSecretGate(ITEM()), true);
 });
 
+test("passesSecretGate scans the save-time taxonomy fields (item 33)", () => {
+  // A secret in topic, category or subcategory fails the gate exactly
+  // like one in text or evidence: the extractor never queues it.
+  assert.equal(passesSecretGate(ITEM({ topic: "api key sk-E2EFAKEKEY0123456789 for the sandbox" })), false);
+  assert.equal(passesSecretGate(ITEM({ category: "postgres://deploy:secretpw@db/loci" })), false);
+  assert.equal(passesSecretGate(ITEM({ subcategory: "api key sk-E2EFAKEKEY0123456789" })), false);
+  // Clean taxonomy fields pass, and absent fields never block.
+  assert.equal(
+    passesSecretGate(ITEM({ topic: "loci-decision", category: "ops", subcategory: "vectors" })),
+    true,
+  );
+});
+
 // -- validation step 5: the near-duplicate rule (§5.5) ----------------------------
 
 const hit = (over = {}) => ({
@@ -271,6 +284,24 @@ test("appendQueueLine and readQueue round-trip and skip unparsable lines", () =>
   assert.deepEqual(readQueue(join(dir, "missing")), []);
 });
 
+test("queue rows carry taxonomy fields; absent ones stay absent (item 33, F8)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  appendQueueLine(dir, queuedLine({ topic: "loci-decision", category: "ops", subcategory: "vectors" }));
+  // A row with no taxonomy serialises without the keys at all — the
+  // exact shape pre-33 rows had, so lineSig stays stable across the
+  // change (undefined, never "").
+  appendQueueLine(dir, queuedLine({ text: "[ops-fact] legacy row shape" }));
+  const lines = readQueue(dir);
+  assert.equal(lines[0].topic, "loci-decision");
+  assert.equal(lines[0].category, "ops");
+  assert.equal(lines[0].subcategory, "vectors");
+  assert.ok(!("topic" in lines[1]));
+  assert.ok(!("category" in lines[1]));
+  const raw = readFileSync(join(dir, "pending.jsonl"), "utf8").trim().split("\n");
+  assert.ok(!raw[1].includes("topic"), raw[1]);
+  assert.ok(!raw[1].includes("category"), raw[1]);
+});
+
 test("flushQueue saves a line, records it in saved.jsonl, and keeps erroring lines", async () => {
   const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
   appendQueueLine(dir, queuedLine());
@@ -341,6 +372,32 @@ test("flushQueue keeps a line appended while its saves run (merge, no lost appen
   assert.ok(!existsSync(join(dir, "pending.jsonl.tmp")), "the temp file must be renamed away");
 });
 
+test("flushQueue forwards taxonomy fields only when defined (item 33, F8)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  // Row 1: a post-33 row with a topic but no category/subcategory.
+  // Row 2: a pre-33-shaped row (keys absent entirely).
+  appendQueueLine(dir, queuedLine({ topic: "loci-decision" }));
+  appendQueueLine(dir, queuedLine({ text: "[ops-fact] legacy row, no taxonomy keys" }));
+  const calls = [];
+  const client = {
+    isReady: () => true,
+    async callTool(name, args) {
+      calls.push({ name, args });
+      return { text: `${"a".repeat(64)}\n`, isError: false };
+    },
+  };
+  const result = await flushQueue(client, dir, {});
+  assert.equal(result.saved.length, 2);
+  const saves = calls.filter((c) => c.name === "loci_save");
+  assert.equal(saves.length, 2);
+  assert.equal(saves[0].args.topic, "loci-decision");
+  assert.ok(!("category" in saves[0].args), "undefined fields must not be forwarded");
+  assert.ok(!("subcategory" in saves[0].args), "undefined fields must not be forwarded");
+  assert.ok(!("topic" in saves[1].args), "legacy rows forward no taxonomy at all");
+  assert.ok(!("category" in saves[1].args));
+  assert.ok(!("subcategory" in saves[1].args));
+});
+
 test("isMemoryIdList accepts hex ids and rejects prose", () => {
   assert.equal(isMemoryIdList(`${"a".repeat(64)}\n${"b".repeat(16)}`), true);
   assert.equal(isMemoryIdList("error: nope"), false);
@@ -396,6 +453,28 @@ test("validateAndEnqueue queues survivors with the §3.5 source_uri and drops se
   assert.equal(line.source_uri, "loci:///pi/loci/decision");
   assert.equal(line.project, "loci");
   assert.equal(line.extractor, "compaction");
+});
+
+test("validateAndEnqueue carries the save-time taxonomy onto the queue row", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const result = await validateAndEnqueue(
+    [ITEM({ topic: "loci-decision", category: "ops", subcategory: "vectors" })],
+    {
+      client: null,
+      stateDir: dir,
+      sessionId: "sess-1",
+      project: "loci",
+      extractor: "compaction",
+      threshold: 0.9,
+      maxItems: 8,
+      log: () => {},
+    },
+  );
+  assert.equal(result.queued.length, 1);
+  const line = readQueue(dir)[0];
+  assert.equal(line.topic, "loci-decision");
+  assert.equal(line.category, "ops");
+  assert.equal(line.subcategory, "vectors");
 });
 
 test("validateAndEnqueue records a near-duplicate drop through the client", async () => {
