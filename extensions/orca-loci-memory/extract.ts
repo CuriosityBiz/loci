@@ -43,7 +43,13 @@ export const EXTRACT_SYSTEM_PROMPT = [
   " subject, no pronouns that need the session, no relative time>,",
   ' "project": <lowercase project name given with the transcript, or "user" for a",',
   ' personal preference that holds across projects>,',
-  ' "evidence": <file path, command, or observation that established it>}.',
+  ' "evidence": <file path, command, or observation that established it>,',
+  ' "topic": <optional: kebab-case topic name derived from the project and the',
+  ' type, e.g. "loci-decision">,',
+  ' "category": <optional: one short lowercase word>,',
+  ' "subcategory": <optional: one short lowercase word inside the category>}.',
+  "Name a topic derived from the project and the type when you can; leave it",
+  "out, with the category and subcategory, when you are not sure.",
   "Keep identifiers exactly as the transcript writes them (ids, version strings,",
   "ticket and release names, nonces and markers) when they are part of the fact.",
   "A nonce or marker in a user statement is part of the fact; copy it verbatim.",
@@ -84,6 +90,10 @@ export interface ExtractItem {
   text: string;
   project?: string;
   evidence?: string;
+  /** Save-time taxonomy (item 33); absent when the model named none. */
+  topic?: string;
+  category?: string;
+  subcategory?: string;
 }
 
 /**
@@ -279,6 +289,10 @@ function normalizeItem(raw: unknown): ExtractItem | null {
     text,
     project: typeof obj.project === "string" && obj.project.trim() ? obj.project.trim() : undefined,
     evidence: typeof obj.evidence === "string" && obj.evidence.trim() ? obj.evidence.trim() : undefined,
+    topic: typeof obj.topic === "string" && obj.topic.trim() ? obj.topic.trim() : undefined,
+    category: typeof obj.category === "string" && obj.category.trim() ? obj.category.trim() : undefined,
+    subcategory:
+      typeof obj.subcategory === "string" && obj.subcategory.trim() ? obj.subcategory.trim() : undefined,
   };
 }
 
@@ -308,7 +322,13 @@ export function validateItems(rawItems: unknown[], maxItems = 8, knownTexts: str
 // -- validation step 4: secret gate -------------------------------------------
 
 export function passesSecretGate(item: ExtractItem): boolean {
-  return !findSecret(item.text) && !(item.evidence && findSecret(item.evidence));
+  return (
+    !findSecret(item.text) &&
+    !(item.evidence && findSecret(item.evidence)) &&
+    !(item.topic && findSecret(item.topic)) &&
+    !(item.category && findSecret(item.category)) &&
+    !(item.subcategory && findSecret(item.subcategory))
+  );
 }
 
 // -- validation step 5: near-duplicate rule (§5.5) -----------------------------
@@ -397,6 +417,10 @@ export interface QueueLine {
   attempts: number;
   /** `provider/modelId` of the extractor, or `compaction` for a harvest. */
   extractor?: string;
+  /** Save-time taxonomy (item 33); absent on rows queued before it. */
+  topic?: string;
+  category?: string;
+  subcategory?: string;
 }
 
 function pendingFile(stateDir: string): string {
@@ -522,11 +546,18 @@ export async function flushQueue(
     }
     let outcome: "saved" | "retry" | "failed" = "retry";
     try {
-      const res = await client.callTool("loci_save", {
+      const args: Record<string, unknown> = {
         content: line.text,
         source_uri: line.source_uri,
         project: line.project,
-      });
+      };
+      // Forward the taxonomy fields only when defined (item 33): rows
+      // queued before the change carry no keys at all, and an empty
+      // string here would be a real argument, not an absent one.
+      if (line.topic !== undefined) args.topic = line.topic;
+      if (line.category !== undefined) args.category = line.category;
+      if (line.subcategory !== undefined) args.subcategory = line.subcategory;
+      const res = await client.callTool("loci_save", args);
       const text = res.text.trim();
       if (!res.isError && !text.startsWith("error:") && isMemoryIdList(text)) {
         outcome = "saved";
@@ -796,6 +827,11 @@ export async function validateAndEnqueue(items: ExtractItem[], deps: PipelineDep
       source_uri: `loci:///pi/${project}/${item.type}`,
       attempts: 0,
       extractor: deps.extractor,
+      // Absent fields stay undefined — JSON drops undefined keys, so
+      // rows queued without taxonomy serialize exactly like pre-33 rows.
+      topic: item.topic,
+      category: item.category,
+      subcategory: item.subcategory,
     });
   }
   for (const line of queued) appendQueueLine(deps.stateDir, line);

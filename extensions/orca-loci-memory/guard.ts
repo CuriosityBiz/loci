@@ -110,18 +110,29 @@ export interface SaveGateDecision {
 
 /**
  * The `tool_call` gate decision for one `mcp__loci__loci_save` call (§4.6):
- * a secret in the content or in the source_uri blocks with its kind named;
- * a save over SAVE_CAP_CHARS blocks with the one-fact-per-save reason. The
- * matcher blocks anything it cannot check (content that is not a string):
- * gates fail closed when they cannot decide.
+ * a secret in the content or in the source_uri or in the save-time taxonomy
+ * fields (topic / category / subcategory, item 33) blocks with its kind
+ * named; a save over SAVE_CAP_CHARS blocks with the one-fact-per-save
+ * reason. The cap counts the content only; taxonomy fields are scanned but
+ * never capped. The matcher blocks anything it cannot check (content that is
+ * not a string): gates fail closed when they cannot decide.
  */
-export function saveGateDecision(text: unknown, sourceUri?: unknown): SaveGateDecision {
+export function saveGateDecision(
+  text: unknown,
+  sourceUri?: unknown,
+  topic?: unknown,
+  category?: unknown,
+  subcategory?: unknown,
+): SaveGateDecision {
   if (typeof text !== "string") {
     return { block: true, reason: "loci-memory guard: cannot check the save content; blocked" };
   }
-  const secret = findSecret(text) ?? (typeof sourceUri === "string" ? findSecret(sourceUri) : null);
-  if (secret) {
-    return { block: true, reason: `loci-memory guard: ${secret.kind} found; remove it and save the rest` };
+  const fields: unknown[] = [text, sourceUri, topic, category, subcategory];
+  for (const field of fields) {
+    const secret = typeof field === "string" ? findSecret(field) : null;
+    if (secret) {
+      return { block: true, reason: `loci-memory guard: ${secret.kind} found; remove it and save the rest` };
+    }
   }
   if (text.length > SAVE_CAP_CHARS) {
     return {

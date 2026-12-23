@@ -43,7 +43,8 @@ const BRIEF_FRAME_OPEN =
 const BRIEF_FRAME_CLOSE =
   "Save rule: one fact per save, at most 400 characters, starting with a " +
   "type tag ([decision], [preference], [ops-fact], [project-state], " +
-  "[how-to], [hypothesis]), self-contained, never secrets.\n" +
+  "[how-to], [hypothesis]), self-contained, never secrets; name a topic " +
+  "at first save (the project name works) and the memory keeps it.\n" +
   "Use the loci-store skill to save.";
 
 const STOPWORDS = new Set([
@@ -573,7 +574,13 @@ export default function (pi: ExtensionAPI) {
       if (event.toolName !== "mcp__loci__loci_save") return undefined;
       // Calls from codemode scripts arrive here too, with parentToolCallId set.
       const input = (event.input ?? {}) as Record<string, unknown>;
-      const decision = saveGateDecision(input.content, input.source_uri);
+      const decision = saveGateDecision(
+        input.content,
+        input.source_uri,
+        input.topic,
+        input.category,
+        input.subcategory,
+      );
       if (decision.block) {
         log(`guard blocked mcp__loci__loci_save: ${decision.reason}`);
         return { block: true, reason: decision.reason };

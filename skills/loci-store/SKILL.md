@@ -65,6 +65,17 @@ Examples of bad and good saves: `references/save-examples.md`.
 - `project`: the lowercase repository or directory name of the session
   (`loci`, `mem-core`) or `user` for cross-project personal preferences.
 - `source_uri`: `loci:///pi/<project>/<type>` (free text to the store).
+- `topic`: name one at first save — a short kebab-case name derived from
+  the project and the fact (e.g. `loci-decision`), with optional
+  `category` and `subcategory` short words. Omit when unsure; the server
+  falls back to the project name. The topic is set once and never
+  changed: an identical re-save returns the same id and keeps the first
+  topic and category. There is no rename path — loci cannot delete or
+  supersede, so a wrong topic stays; correct the fact in the text
+  instead. Never put the topic, category or sub-category into the memory
+  text (identical text replays on a content hash; changed text forks a
+  new memory) and never into `source_uri` (a fixed vocabulary map).
+  Memories saved before the taxonomy existed keep their original topic.
 
 ## Near-duplicate check before every save
 

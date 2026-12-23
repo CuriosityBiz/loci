@@ -10,6 +10,9 @@ Exposes four thin tools over mem_core:
 All tools accept optional ``db`` (default "mem-core.db"),
 ``provider`` (default "config", "fake" or "config"), and
 ``project`` (default varies by tool — see each tool's docstring) parameters.
+``loci_save`` additionally accepts optional ``topic``, ``category``, and
+``subcategory`` for explicit taxonomy — normalized at the seam (see its
+docstring and :func:`_save_taxonomy`).
 
 Tool bodies are thin: argument handling + core calls + string formatting.
 No math, SQL, or hashing in tool bodies.
@@ -43,6 +46,7 @@ from mem_core.storage.relational_store import (
     SupersedesHistory,
 )
 from mem_core.storer import Storer
+from mem_core.sync.layout import slugify
 from mem_core.types import Provenance, Scope, VerbatimRecord
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 from mem_core.wiring import build_provider, build_store
@@ -383,6 +387,63 @@ async def loci_recall(
         return f"error: {exc}"
 
 
+# Save-time taxonomy normalization (item 33).  The topic is folded with
+# the cluster layout's own slugify (case-folded, ≤60 chars, single
+# hyphens, never a Windows reserved name) so the stored topic, the
+# recall header and the cluster folder always agree.  An empty or
+# whitespace-only topic falls back to the slug of the project name,
+# and finally to "uncategorized" when even that folds to nothing.
+# Category and sub-category are stripped and None when empty — never
+# "".  A sub-category without a category is dropped: its folder level
+# would sit directly under the topic (ambiguous depth).
+
+_TAXONOMY_FALLBACK_TOPIC = "uncategorized"
+
+
+def _normalize_topic(topic: str | None, project: str) -> str:
+    """Fold an explicit save topic into a safe slug, with fallbacks.
+
+    Args:
+        topic: The caller-supplied topic (None or blank allowed).
+        project: Project scope; its slug is the fallback when the
+            topic folds to nothing.
+
+    Returns:
+        A non-empty slug: the folded topic, else the folded project,
+        else ``"uncategorized"``.
+    """
+    return slugify(topic or "") or slugify(project) or _TAXONOMY_FALLBACK_TOPIC
+
+
+def _clean_taxon(value: str | None) -> str | None:
+    """Strip a category/sub-category value; None when nothing remains."""
+    return value.strip() if value and value.strip() else None
+
+
+def _save_taxonomy(
+    topic: str | None,
+    category: str | None,
+    subcategory: str | None,
+    project: str,
+) -> tuple[str, str | None, str | None]:
+    """Normalize loci_save taxonomy arguments into stored values.
+
+    Args:
+        topic: Caller-supplied topic (may be None or blank).
+        category: Caller-supplied category (may be None or blank).
+        subcategory: Caller-supplied sub-category (may be None or blank).
+        project: Project scope; the topic fallback source.
+
+    Returns:
+        ``(topic, category, subcategory)`` — the topic always folds to
+        a non-empty slug; category is stripped or None; subcategory
+        survives only together with a set category.
+    """
+    folded_category = _clean_taxon(category)
+    folded_subcategory = _clean_taxon(subcategory) if folded_category else None
+    return _normalize_topic(topic, project), folded_category, folded_subcategory
+
+
 @mcp.tool()
 async def loci_save(
     content: str,
@@ -390,6 +451,9 @@ async def loci_save(
     db: str = "mem-core.db",
     provider: str = "config",
     project: str = "default",
+    topic: str | None = None,
+    category: str | None = None,
+    subcategory: str | None = None,
 ) -> str:
     """Ingest a single piece of content into the mem-core memory store.
 
@@ -404,6 +468,17 @@ async def loci_save(
         provider: Embedding provider — "config" (real ST) or "fake"
             (offline deterministic).
         project: Project scope (default: "default").
+        topic: Topic id for the record.  Folded to a safe slug (the
+            cluster layout's slugify: case-folded, ≤60 chars, single
+            hyphens).  When omitted or blank the project name is used,
+            and "uncategorized" when even that folds to nothing.  Set
+            at first save: a re-save of identical text replays the
+            existing id and keeps the first topic — memories are placed
+            once and never moved.
+        category: Optional category; stripped, None when blank.
+        subcategory: Optional sub-category; stripped, None when blank.
+            Dropped when category is unset (no sub-category level
+            directly under the topic).
 
     Returns:
         Newline-joined memory ids, one per chunk produced by the
@@ -415,6 +490,9 @@ async def loci_save(
             return "error: empty content"
 
         source_uri = source_uri or "loci://save"
+        topic_value, category_value, subcategory_value = _save_taxonomy(
+            topic, category, subcategory, project
+        )
         provider_instance = build_provider(provider)
         dim = await provider_instance.dim()
         store, vec_idx, lex_idx = await _cache_build_store_async(db, dim)
@@ -429,6 +507,8 @@ async def loci_save(
                     source_uri=source_uri, span=None, observed_at=None
                 ),
                 role="assistant",
+                category=category_value,
+                subcategory=subcategory_value,
             )
             records = [record]
             storer = Storer(
@@ -437,6 +517,7 @@ async def loci_save(
                 provider_instance,
                 project=project,
                 vector_index=vec_idx,
+                topic=topic_value,
             )
             ids = await storer.ingest()
             if not ids:

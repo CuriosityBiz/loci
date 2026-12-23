@@ -520,6 +520,215 @@ def test_save_empty_content(tmp_db: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Explicit taxonomy at save time (topic / category / subcategory)
+# ---------------------------------------------------------------------------
+
+
+def _taxonomy_row(tmp_db: Path, memory_id: str) -> tuple[str, str | None, str | None]:
+    """Read (topic_id, category, sub_category) for one memory row."""
+    with closing(sqlite3.connect(tmp_db)) as conn:
+        row = conn.execute(
+            "SELECT topic_id, category, sub_category FROM memories WHERE memory_id = ?",
+            (memory_id,),
+        ).fetchone()
+    assert row is not None, f"memory {memory_id} not found in {tmp_db}"
+    return row
+
+
+def test_save_with_topic_lands_with_that_topic(tmp_db: Path) -> None:
+    """loci_save with topic/category/subcategory files them on the row."""
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            result = await client.call_tool(
+                "loci_save",
+                {
+                    "content": "[decision] The loci store uses lemonade-embed.",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "loci",
+                    "topic": "embedding-setup",
+                    "category": "ops",
+                    "subcategory": "vectors",
+                },
+            )
+            assert result.is_error is False, result.content
+            saved_id = result.content[0].text.strip().split("\n")[0]
+
+        topic_id, category, subcategory = _taxonomy_row(tmp_db, saved_id)
+        assert topic_id == "embedding-setup"
+        assert category == "ops"
+        assert subcategory == "vectors"
+
+    asyncio.run(_check())
+
+
+def test_save_topic_slug_folded_and_capped(tmp_db: Path) -> None:
+    """A messy topic folds to the cluster layout's slug shape.
+
+    Case and whitespace/punctuation folds to single hyphens (the same
+    slugify the cluster layout uses), and the fold is capped at 60
+    characters — the stored topic, the recall header and the folder all
+    agree.
+    """
+    messy = "Build  System!! " + "x" * 80
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            result = await client.call_tool(
+                "loci_save",
+                {
+                    "content": "[ops-fact] The build system runs cmake with ninja.",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "loci",
+                    "topic": messy,
+                },
+            )
+            assert result.is_error is False, result.content
+            saved_id = result.content[0].text.strip().split("\n")[0]
+
+        topic_id, _category, _subcategory = _taxonomy_row(tmp_db, saved_id)
+        # "build-system-" is 13 chars; the fold caps the whole slug at 60.
+        assert topic_id == "build-system-" + "x" * 47
+        assert len(topic_id) == 60
+
+    asyncio.run(_check())
+
+
+def test_save_without_topic_falls_back_to_project(tmp_db: Path) -> None:
+    """An omitted, empty or whitespace topic falls back to the project name.
+
+    Per the design text the fallback is the project name (slug-folded),
+    not the provenance derivation: "" and "   " produce the same topic
+    as omitting the parameter entirely — never a blank-looking topic
+    row (the cluster codec would reject it at push).
+    """
+    cases = {
+        "omitted": {},
+        "empty": {"topic": ""},
+        "whitespace": {"topic": "   "},
+    }
+
+    async def _check() -> None:
+        for name, extra in cases.items():
+            async with Client(FastMCPTransport(mcp)) as client:
+                result = await client.call_tool(
+                    "loci_save",
+                    {
+                        "content": f"[ops-fact] Fallback {name} case.",
+                        "db": str(tmp_db),
+                        "provider": "fake",
+                        "project": "loci",
+                        **extra,
+                    },
+                )
+                assert result.is_error is False, result.content
+                saved_id = result.content[0].text.strip().split("\n")[0]
+
+            topic_id, category, subcategory = _taxonomy_row(tmp_db, saved_id)
+            assert topic_id == "loci", f"case {name}"
+            assert category is None
+            assert subcategory is None
+
+    asyncio.run(_check())
+
+
+def test_save_subcategory_without_category_is_dropped(tmp_db: Path) -> None:
+    """A sub-category with no category is dropped, not placed under the topic.
+
+    The sub-category level would otherwise sit directly under the topic
+    (ambiguous folder depth); with both set, both survive.
+    """
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            orphan = await client.call_tool(
+                "loci_save",
+                {
+                    "content": "[ops-fact] pytest runs with -x in the loci gate.",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "loci",
+                    "topic": "testing",
+                    "subcategory": "pytest",
+                },
+            )
+            assert orphan.is_error is False, orphan.content
+            orphan_id = orphan.content[0].text.strip().split("\n")[0]
+
+            paired = await client.call_tool(
+                "loci_save",
+                {
+                    "content": "[ops-fact] the gate runs pytest then ruff.",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "loci",
+                    "topic": "testing",
+                    "category": "gates",
+                    "subcategory": "pytest",
+                },
+            )
+            assert paired.is_error is False, paired.content
+            paired_id = paired.content[0].text.strip().split("\n")[0]
+
+        assert _taxonomy_row(tmp_db, orphan_id) == ("testing", None, None)
+        assert _taxonomy_row(tmp_db, paired_id) == ("testing", "gates", "pytest")
+
+    asyncio.run(_check())
+
+
+def test_resave_same_text_different_topic_stays_same_id(tmp_db: Path) -> None:
+    """A re-save of identical text under another topic replays, no fork.
+
+    The id hashes the content alone: the second save returns the same
+    id, writes no second row, adds no second topic row, and the
+    first-save topic is preserved (file-placed-once: a memory is placed
+    once and never moved).
+    """
+    content = "[decision] loci saves name their topic at first save time."
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            first = await client.call_tool(
+                "loci_save",
+                {
+                    "content": content,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "loci",
+                    "topic": "alpha",
+                },
+            )
+            assert first.is_error is False, first.content
+            second = await client.call_tool(
+                "loci_save",
+                {
+                    "content": content,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "loci",
+                    "topic": "beta",
+                },
+            )
+            assert second.is_error is False, second.content
+
+        assert first.content[0].text.strip() == second.content[0].text.strip()
+        saved_id = first.content[0].text.strip()
+        with closing(sqlite3.connect(tmp_db)) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            topic_count = conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
+            topic_rows = conn.execute("SELECT topic_id FROM topics").fetchall()
+        assert count == 1
+        assert topic_count == 1  # the replay added no topic row
+        assert topic_rows == [("alpha",)]
+        topic_id, _category, _subcategory = _taxonomy_row(tmp_db, saved_id)
+        assert topic_id == "alpha"
+
+    asyncio.run(_check())
+
+
+# ---------------------------------------------------------------------------
 # Tool param defaults
 # ---------------------------------------------------------------------------
 
@@ -1172,7 +1381,10 @@ def test_recall_hit_header_fields_and_excerpt(tmp_db: Path) -> None:
             assert header["_number"] == "1."
             assert header["_memory_id"] == memory_id
             assert header["project"] == "test"
-            assert header["topic"] == "uncategorized"
+            # Save-time taxonomy fallback: a save without an explicit
+            # topic lands under the project-name slug, not the
+            # provenance-derived "uncategorized".
+            assert header["topic"] == "test"
             assert header["created_at"].startswith("20")
             assert "T" in header["created_at"]
             # A single memory is always in the vector leg → numeric cosine.
