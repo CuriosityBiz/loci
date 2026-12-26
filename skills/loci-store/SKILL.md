@@ -50,8 +50,8 @@ Examples of bad and good saves: `references/save-examples.md`.
 
 ## How to write one save
 
-- One fact per `loci_save` call. Target at most 400 characters; hard cap
-  1500.
+- One fact per `loci_save` call. Target at most 1000 characters; hard cap
+  4000 (the extension guard).
 - Start with a type tag in square brackets: `[decision]`, `[preference]`,
   `[ops-fact]`, `[project-state]`, `[how-to]`, `[hypothesis]`. loci has no
   type parameter; the tag is plain text the lexical search finds.
@@ -81,13 +81,19 @@ Examples of bad and good saves: `references/save-examples.md`.
 
 1. Recall the candidate text: `loci_recall` with the candidate as query,
    `k=3`, `project: ""`.
-2. Read `cos=` on the first hit.
+2. Read `cos=` on the first hit. If its excerpt is cut (marked with `…` at
+   either end) and a number or date matters, `loci_fetch` the id first and
+   read the full text.
 3. At 0.90 or above the fact is already known: skip the save and name the
    memory that already holds it — unless the new text begins
    `Corrects earlier note:` or differs from the recalled excerpt in a
    number, a date, or a negation. Then save it as a correction: start the
    text with `[decision] Corrects earlier note:` or `[ops-fact] Corrects
    earlier note:` and state the current truth.
+   The length-ratio rule: a first hit at 0.90 or above counts as duplicate
+   only when the candidate's length is between half and twice the hit's
+   length; outside that range require 0.95, and at or beyond four times
+   never.
 4. Below 0.90, save.
 
 ## After saving

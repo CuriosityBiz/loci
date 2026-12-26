@@ -43,7 +43,9 @@ Each hit is a header line plus an excerpt line:
 - `topic` and `created_at` tell where and when the memory was written;
   when two memories disagree, prefer the later `created_at`.
 - The excerpt is a part of the memory, cut around the matching words.
-  When the full text matters, `loci_fetch` the id.
+  When the full text matters, `loci_fetch` the id. A cut excerpt is marked
+  with `…` at either end; when the answer depends on a number or a date,
+  `loci_fetch` the id first rather than reading it off the excerpt.
 
 ## How to report
 

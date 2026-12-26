@@ -55,7 +55,11 @@ project=<project> created_at=<date>` with a short excerpt line under each;
   text; at `cos=` 0.90 or above on the first hit the fact is already known —
   skip the save and name the existing id, unless the new text begins
   `Corrects earlier note:` or differs from the recalled excerpt in a number,
-  a date, or a negation.
+  a date, or a negation. The length-ratio rule: a first hit at 0.90 or
+  above counts as duplicate only when the candidate's length is between
+  half and twice the hit's length; outside that range require 0.95, and at
+  or beyond four times never. If the excerpt is cut (marked with `…` at
+  either end) and a number or date matters, `loci_fetch` the id first.
 - **Topic at save time.** A save may name a `topic` (and optional
   `category` / `subcategory`); the topic is fixed at first save and never
   renamed — an identical re-save keeps the first topic, and memories saved
