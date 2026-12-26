@@ -34,12 +34,12 @@ export type KnownType = (typeof KNOWN_TYPES)[number];
 
 const TAG_RE = /^\[(decision|preference|ops-fact|project-state|how-to|hypothesis)\]\s*/i;
 
-/** The extractor system prompt (§4.4): JSON array, ≤ 8 objects, §3.4 exclusions. */
+/** The extractor system prompt (§4.4): JSON array, ≤ 4 objects, §3.4 exclusions. */
 export const EXTRACT_SYSTEM_PROMPT = [
   "You extract durable learnings from a coding-session transcript.",
-  "Reply with ONLY a JSON array of at most eight objects, each shaped:",
+  "Reply with ONLY a JSON array of at most four objects, each shaped:",
   '{"type": <one of: decision, preference, ops-fact, project-state, how-to, hypothesis>,',
-  ' "text": <one self-contained fact, at most 400 characters, naming the project and',
+  ' "text": <one self-contained fact, at most 1000 characters, naming the project and',
   " subject, no pronouns that need the session, no relative time>,",
   ' "project": <lowercase project name given with the transcript, or "user" for a",',
   ' personal preference that holds across projects>,',
@@ -153,9 +153,9 @@ const RULE_PHRASES = [
   "type tag",
   "self-contained",
   "no relative time",
-  "at most 400",
-  "≤400",
-  "400 characters",
+  "at most 1000",
+  "≤1000",
+  "1000 characters",
   "skill.md",
   "/skill:",
   "system prompt",
@@ -184,7 +184,7 @@ const RULE_PHRASES = [
 /** Phrases that betray the item as a mention of the extractor prompt itself. */
 const PROMPT_PHRASES = [
   "json array",
-  "eight objects",
+  "four objects",
   "extractor prompt",
   "the prompt asks",
   "return only json",
@@ -296,12 +296,23 @@ function normalizeItem(raw: unknown): ExtractItem | null {
   };
 }
 
+/** Items over this length are kept (the guard allows 4,000) but logged (design §6.1 line 7). */
+const EXTRACT_OVERSIZE_CHARS = 1200;
+
 /**
- * Validation steps 2-3 of §4.4: keep known types, cap at eight, drop short
- * items, rule restatements, and mentions of the extractor prompt. Each
- * survivor's text carries its type tag (§3.5).
+ * Validation steps 2-3 of §4.4: keep known types (at most four objects,
+ * config extractMaxCands), drop short items, rule restatements, and mentions of the extractor prompt. Each
+ * survivor's text carries its type tag (§3.5). Items over 1,200 characters
+ * are kept and logged, not dropped (§6.1). `knownTexts` is the caller's
+ * memory of what this session already extracted. `log` receives one
+ * "extract oversize <n>" line per kept-but-long item.
  */
-export function validateItems(rawItems: unknown[], maxItems = 8, knownTexts: string[] = []): ExtractItem[] {
+export function validateItems(
+  rawItems: unknown[],
+  maxItems = 4,
+  knownTexts: string[] = [],
+  log?: (line: string) => void,
+): ExtractItem[] {
   const known: ExtractItem[] = [];
   for (const raw of rawItems) {
     const item = normalizeItem(raw);
@@ -314,6 +325,7 @@ export function validateItems(rawItems: unknown[], maxItems = 8, knownTexts: str
     if (item.text.length < 40) continue;
     if (isRuleRestatement(item.text)) continue;
     if (repeatsKnownText(item.text, knownTexts)) continue;
+    if (item.text.length > EXTRACT_OVERSIZE_CHARS) log?.(`extract oversize ${item.text.length}`);
     out.push(item);
   }
   return out;
@@ -381,9 +393,33 @@ export interface NearDupDecision {
 }
 
 /**
+ * The length-ratio rule of design §6.3 (amendment 12.3): "a first hit at
+ * 0.90 or above counts as duplicate only when the candidate's length is
+ * between half and twice the hit's length; outside that range require
+ * 0.95, and outside four times never." In band [0.5, 2] the bare threshold
+ * suffices; in (0.25, 0.5) and (2, 4) a near-identical 0.95 is required;
+ * at or beyond four times either way the candidate is never a duplicate,
+ * whatever the cosine — a long candidate that merely shares the hit's
+ * first fact survives.
+ */
+export function lengthRatioAllowsDrop(
+  candidateLen: number,
+  hitLen: number,
+  cos: number,
+  threshold: number,
+): boolean {
+  if (hitLen <= 0) return cos >= 0.95;
+  const ratio = candidateLen / hitLen;
+  if (ratio >= 4 || ratio <= 0.25) return false; // outside four times: never
+  const inBand = ratio >= 0.5 && ratio <= 2;
+  return cos >= (inBand ? threshold : Math.max(threshold, 0.95));
+}
+
+/**
  * §4.4 step 5 with §5.5: below the threshold (or a lexical-only hit with no
  * cosine) save; at or above it save as a correction when the item is one or
- * materially differs; otherwise drop and record the existing id.
+ * materially differs; otherwise the length-ratio rule of §6.3 decides: drop
+ * and record the existing id.
  */
 export function nearDupDecision(itemText: string, hits: RecallHit[], threshold: number): NearDupDecision {
   const first = hits[0];
@@ -393,6 +429,52 @@ export function nearDupDecision(itemText: string, hits: RecallHit[], threshold: 
   if (!Number.isFinite(cos) || cos < threshold) return { action: "save" };
   if (isCorrectionText(itemText)) return { action: "correction" };
   if (differsInNumberDateOrNegation(itemText, first.excerpt)) return { action: "correction" };
+  if (!lengthRatioAllowsDrop(itemText.length, first.excerpt.length, cos, threshold)) return { action: "save" };
+  return { action: "drop", existingId: first.memoryId };
+}
+
+export interface NearDupFetchOpts {
+  /** Fetches the full text of a hit; may throw (the caller keeps the candidate). */
+  fetchText?: (memoryId: string) => Promise<string>;
+  log?: (line: string) => void;
+}
+
+/**
+ * The §4.4 step 5 verdict with the fetch-first amendment of design §12.3:
+ * when the first hit compares at or above the threshold and its excerpt is
+ * cut (marked with the "…" at either end), the hit's full text is fetched before the
+ * duplicate verdict — the differs-check and the length ratio both read the
+ * fetched text. A failed fetch keeps the candidate and logs one line; it
+ * never throws.
+ */
+export async function nearDupDecisionFetch(
+  itemText: string,
+  hits: RecallHit[],
+  threshold: number,
+  opts: NearDupFetchOpts = {},
+): Promise<NearDupDecision> {
+  const first = hits[0];
+  if (!first) return { action: "save" };
+  if (first.cos === "" || first.cos === "-") return { action: "save" };
+  const cos = Number.parseFloat(first.cos);
+  if (!Number.isFinite(cos) || cos < threshold) return { action: "save" };
+  if (isCorrectionText(itemText)) return { action: "correction" };
+  let compareText = first.excerpt;
+  // The server marks a cut at either end with the "…" glyph (server.py
+  // `_token_window_excerpt`): a leading or a trailing mark both mean the
+  // excerpt is partial, so both trigger the fetch.
+  const cut = first.excerpt.endsWith("…") || first.excerpt.startsWith("…");
+  if (cut && opts.fetchText) {
+    try {
+      compareText = await opts.fetchText(first.memoryId);
+    } catch (err) {
+      // A failed fetch is not a duplicate: keep the candidate, log a line.
+      opts.log?.(`extract near-dup fetch failed ${first.memoryId.slice(0, 8)}: ${String(err)}`);
+      return { action: "save" };
+    }
+  }
+  if (differsInNumberDateOrNegation(itemText, compareText)) return { action: "correction" };
+  if (!lengthRatioAllowsDrop(itemText.length, compareText.length, cos, threshold)) return { action: "save" };
   return { action: "drop", existingId: first.memoryId };
 }
 
@@ -790,7 +872,7 @@ export interface PipelineResult {
  * `loci:///pi/<project>/<type>`, the same one the loci-store skill uses.
  */
 export async function validateAndEnqueue(items: ExtractItem[], deps: PipelineDeps): Promise<PipelineResult> {
-  const validated = validateItems(items, deps.maxItems, deps.knownTexts ?? []);
+  const validated = validateItems(items, deps.maxItems, deps.knownTexts ?? [], deps.log);
   const queued: QueueLine[] = [];
   let dropped = items.length - validated.length;
   for (const item of validated) {
@@ -804,7 +886,47 @@ export async function validateAndEnqueue(items: ExtractItem[], deps: PipelineDep
     if (client && client.isReady() && (deps.deadlineMs === undefined || Date.now() < deps.deadlineMs)) {
       try {
         const res = await client.callTool("loci_recall", { query: item.text, k: 3, project: "" });
-        decision = nearDupDecision(item.text, parseRecallHits(res.text), deps.threshold);
+        decision = await nearDupDecisionFetch(item.text, parseRecallHits(res.text), deps.threshold, {
+          log: deps.log,
+          fetchText: async (memoryId) => {
+            // The respawn-and-retry wrapper (index.ts callLoci) can outlive
+            // the run's bound (§4.4), so the deadline is re-checked around
+            // the fetch: one past it is not started, one that crosses it is
+            // abandoned — the candidate is kept either way.
+            const deadline = deps.deadlineMs;
+            if (deadline !== undefined && Date.now() >= deadline) {
+              throw new Error("extract deadline exceeded before dedupe fetch");
+            }
+            const fetchPromise = client.callTool("loci_fetch", { memory_id: memoryId }).then((fetched) => {
+              const text = typeof fetched.text === "string" ? fetched.text : "";
+              if (fetched.isError || text.startsWith("error:")) {
+                throw new Error(text.slice(0, 120) || "loci_fetch error");
+              }
+              return text;
+            });
+            if (deadline === undefined) return fetchPromise;
+            // A late rejection must not surface as unhandled once the race
+            // below has been lost.
+            fetchPromise.catch(() => {});
+            const remaining = Math.max(0, deadline - Date.now());
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              return await Promise.race([
+                fetchPromise,
+                new Promise<never>((_, reject) => {
+                  // The timer stays ref'd: it is bounded by the deadline and
+                  // cleared in the finally, so it can never keep a run alive.
+                  timer = setTimeout(
+                    () => reject(new Error("extract deadline exceeded during dedupe fetch")),
+                    remaining,
+                  );
+                }),
+              ]);
+            } finally {
+              if (timer !== undefined) clearTimeout(timer);
+            }
+          },
+        });
       } catch (err) {
         // A failing dedupe check must not lose the learning: exact replays
         // are still deduplicated at save time (§3.5), so save and log.
