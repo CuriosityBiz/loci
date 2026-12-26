@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { LociClient } from "./loci-client.ts";
+
 import {
   acquireLock,
   appendQueueLine,
@@ -362,6 +364,138 @@ test("a failed fetch keeps the candidate and logs one line", async () => {
   assert.equal(result.dropped, 0);
   assert.equal(logs.length, 1);
   assert.ok(logs[0].startsWith("extract near-dup fetch failed"), logs[0]);
+});
+
+test("a fetch error reply keeps the candidate and logs one line", async () => {
+  // The server's plain error shape: isError false, text starting with
+  // "error:" (e.g. an unknown memory id).
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const hitId = "b".repeat(64);
+  const excerpt =
+    "[ops-fact] The loci deploy procedure runs in four steps on the work machine: first pull the branch and rebase it onto main before the test suite runs…";
+  const client = {
+    isReady: () => true,
+    async callTool(name) {
+      if (name === "loci_recall") {
+        return {
+          text: `1. ${hitId} score=0.95 cos=0.94 topic=uncategorized project=loci created_at=2026-12-26T00:00:00+00:00\n   ${excerpt}`,
+          isError: false,
+        };
+      }
+      return { text: "error: unknown memory id bbbbbbbb", isError: false };
+    },
+  };
+  const logs = [];
+  const result = await validateAndEnqueue([ITEM({ type: "ops-fact", text: LONG_FACT })], {
+    client,
+    stateDir: dir,
+    sessionId: "sess-1",
+    project: "loci",
+    extractor: "test",
+    threshold: 0.9,
+    maxItems: 8,
+    log: (line) => logs.push(line),
+  });
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.dropped, 0);
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].startsWith("extract near-dup fetch failed"), logs[0]);
+  assert.ok(logs[0].includes("unknown memory id"), logs[0]);
+});
+
+test("a rejecting client keeps the candidate and logs one line", async () => {
+  // callTool rejects between recall and fetch (the server died).
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const hitId = "b".repeat(64);
+  const excerpt =
+    "[ops-fact] The loci deploy procedure runs in four steps on the work machine: first pull the branch and rebase it onto main before the test suite runs…";
+  const client = {
+    isReady: () => true,
+    async callTool(name) {
+      if (name === "loci_recall") {
+        return {
+          text: `1. ${hitId} score=0.95 cos=0.94 topic=uncategorized project=loci created_at=2026-12-26T00:00:00+00:00\n   ${excerpt}`,
+          isError: false,
+        };
+      }
+      throw new Error("loci server exited");
+    },
+  };
+  const logs = [];
+  const result = await validateAndEnqueue([ITEM({ type: "ops-fact", text: LONG_FACT })], {
+    client,
+    stateDir: dir,
+    sessionId: "sess-1",
+    project: "loci",
+    extractor: "test",
+    threshold: 0.9,
+    maxItems: 8,
+    log: (line) => logs.push(line),
+  });
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.dropped, 0);
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].startsWith("extract near-dup fetch failed"), logs[0]);
+  assert.ok(logs[0].includes("loci server exited"), logs[0]);
+});
+
+test("a hanging fetch is cut by the client timeout and keeps the candidate", async () => {
+  // The real LociClient against a server that answers the handshake and
+  // the recall but never answers the fetch: the per-call timeout rejects,
+  // the candidate is kept, one log line, no throw. Production wraps the
+  // client in one respawn-and-retry; the rejection path is identical.
+  const dir = mkdtempSync(join(tmpdir(), "loci-hang-"));
+  const hitId = "c".repeat(64);
+  const excerpt =
+    "[ops-fact] The loci deploy procedure runs in four steps on the work machine: first pull the branch and rebase it onto main before the test suite runs…";
+  const recallText = `1. ${hitId} score=0.95 cos=0.94 topic=uncategorized project=loci created_at=2026-12-26T00:00:00+00:00\n   ${excerpt}`;
+  const server = join(dir, "hang-server.mjs");
+  writeFileSync(
+    server,
+    `import { createInterface } from "node:readline";
+const recall = ${JSON.stringify(recallText)};
+createInterface({ input: process.stdin }).on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const reply = (result) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
+  if (msg.method === "initialize") {
+    reply({ protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "hang", version: "1" } });
+  } else if (msg.method === "tools/call" && msg.params && msg.params.name === "loci_recall") {
+    reply({ content: [{ type: "text", text: recall }] });
+  }
+  // loci_fetch and anything else: never answered — the client times out.
+});
+`,
+  );
+  const mcpJson = join(dir, "mcp.json");
+  writeFileSync(
+    mcpJson,
+    JSON.stringify({ mcpServers: { loci: { command: process.execPath, args: [server] } } }),
+  );
+  const client = new LociClient({ mcpJson, db: join(dir, "unused.db"), timeoutMs: 500 });
+  const logs = [];
+  let result;
+  try {
+    await client.start();
+    result = await validateAndEnqueue([ITEM({ type: "ops-fact", text: LONG_FACT })], {
+      client,
+      stateDir: dir,
+      sessionId: "sess-1",
+      project: "loci",
+      extractor: "test",
+      threshold: 0.9,
+      maxItems: 8,
+      log: (line) => logs.push(line),
+    });
+  } finally {
+    client.close();
+  }
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.dropped, 0);
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].startsWith("extract near-dup fetch failed"), logs[0]);
+  assert.ok(logs[0].includes("timed out"), logs[0]);
 });
 
 // -- the compaction harvest (§4.2) -------------------------------------------------
