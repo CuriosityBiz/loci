@@ -442,7 +442,7 @@ export interface NearDupFetchOpts {
 /**
  * The §4.4 step 5 verdict with the fetch-first amendment of design §12.3:
  * when the first hit compares at or above the threshold and its excerpt is
- * cut (ends with the "…" marker), the hit's full text is fetched before the
+ * cut (marked with the "…" at either end), the hit's full text is fetched before the
  * duplicate verdict — the differs-check and the length ratio both read the
  * fetched text. A failed fetch keeps the candidate and logs one line; it
  * never throws.
@@ -460,7 +460,11 @@ export async function nearDupDecisionFetch(
   if (!Number.isFinite(cos) || cos < threshold) return { action: "save" };
   if (isCorrectionText(itemText)) return { action: "correction" };
   let compareText = first.excerpt;
-  if (first.excerpt.endsWith("…") && opts.fetchText) {
+  // The server marks a cut at either end with the "…" glyph (server.py
+  // `_token_window_excerpt`): a leading or a trailing mark both mean the
+  // excerpt is partial, so both trigger the fetch.
+  const cut = first.excerpt.endsWith("…") || first.excerpt.startsWith("…");
+  if (cut && opts.fetchText) {
     try {
       compareText = await opts.fetchText(first.memoryId);
     } catch (err) {

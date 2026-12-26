@@ -271,6 +271,15 @@ test("nearDupDecisionFetch fetches only a cut excerpt", async () => {
   );
   assert.deepEqual(decision, { action: "drop", existingId: "a".repeat(64) });
   assert.equal(fetches, 0);
+  // A cut head is a cut too: the leading "…" marker triggers the fetch.
+  const headDecision = await nearDupDecisionFetch(
+    ITEM().text,
+    [hit({ excerpt: "…" + ITEM().text })],
+    0.9,
+    opts,
+  );
+  assert.deepEqual(headDecision, { action: "drop", existingId: "a".repeat(64) });
+  assert.equal(fetches, 1); // the head-cut excerpt fetched exactly once
 });
 
 test("a cut excerpt triggers one fetch and keeps the candidate when the full text differs", async () => {
