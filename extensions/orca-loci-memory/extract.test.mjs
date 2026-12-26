@@ -23,6 +23,7 @@ import {
   isCorrectionText,
   isMemoryIdList,
   nearDupDecision,
+  nearDupDecisionFetch,
   parseExtractJson,
   projectSlug,
   repeatsKnownText,
@@ -187,6 +188,162 @@ test("differsInNumberDateOrNegation reads numbers, dates and negations", () => {
   assert.equal(differsInNumberDateOrNegation("on 2026-12-22 we decided", "on 2026-12-23 we decided"), true);
   assert.equal(differsInNumberDateOrNegation("we will use it", "we will not use it"), true);
   assert.equal(differsInNumberDateOrNegation("count is 3", "count is 3"), false);
+});
+
+// -- the 1000-character raise (design §6.1, §6.3, §12.3 — item 40) ------------------
+
+// A realistic 903-character candidate: survives validation, trips no rule
+// phrase, transient pattern, or secret gate.
+const LONG_FACT =
+  "[ops-fact] The loci deploy procedure runs in four steps on the work machine: first pull the feat/wiki-caps branch from origin and rebase it onto main, then run the node test suite for the extension and the uv pytest suite for the server, then reinstall the two tools with uv tool install --reinstall, and finally restart the running pi session so the new server binary is picked up. A session left running on the old binary keeps the old tool definitions until it restarts, which is why the restart is the last step and not an optional one. The rebase step refuses to run when the branch has conflicts, so conflicts are resolved by hand before the test step begins. The whole procedure takes about three minutes on the work machine. The four steps run in order, and a failure in any step stops the deploy until the step is fixed by hand and the procedure is run again from the start on the same machine.";
+
+test("a ~900-character candidate survives validation (the 1000-char raise)", () => {
+  assert.ok(LONG_FACT.length >= 850 && LONG_FACT.length <= 1000, `length ${LONG_FACT.length}`);
+  const items = validateItems([{ type: "ops-fact", text: LONG_FACT }], 8);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].text, LONG_FACT); // the tag is already present
+});
+
+test("restatements of the new 1000-character rule are dropped", () => {
+  const items = validateItems(
+    [
+      {
+        type: "preference",
+        text: "Target at most 1000 characters per memory, with the hard cap kept at 4000 by the extension guard.",
+      },
+      { type: "ops-fact", text: "The save target is now ≤1000 characters, raised from the old target on 2026-12-26." },
+    ],
+    8,
+  );
+  assert.equal(items.length, 0);
+});
+
+test("validateItems logs an oversize item over 1200 characters and keeps it", () => {
+  const lines = [];
+  const big = "[ops-fact] The deploy procedure runs in steps on the work machine and the note grows long. ".repeat(20).trim();
+  assert.ok(big.length > 1200, `length ${big.length}`);
+  const items = validateItems([{ type: "ops-fact", text: big }], 8, [], (line) => lines.push(line));
+  assert.equal(items.length, 1);
+  assert.deepEqual(lines, [`extract oversize ${big.length}`]);
+  const short = validateItems([ITEM()], 8, [], (line) => lines.push(line));
+  assert.equal(short.length, 1);
+  assert.equal(lines.length, 1); // the short item logged nothing
+});
+
+test("a candidate 8x its hit drops at 0.95+ but not at 0.94 (the length-ratio rule)", () => {
+  const excerpt = "[ops-fact] The server listens on port 8080 for the loci API.";
+  const candidate =
+    "[ops-fact] The server listens on port 8080 for the loci API. " +
+    "The listening address was recorded with the rest of the deployment notes for the loci stack, and the port value stayed the same across every recorded change to the stack, so the note keeps the single value that all of the recordings share. The deployment notes for the loci stack also record the restart procedure and the verification steps that follow a restart, and every one of those recordings keeps the port value unchanged.";
+  assert.ok(candidate.length / excerpt.length >= 4, `ratio ${candidate.length / excerpt.length}`);
+  assert.deepEqual(nearDupDecision(candidate, [hit({ excerpt, cos: "0.96" })], 0.9), {
+    action: "drop",
+    existingId: "a".repeat(64),
+  });
+  // Outside the band a near-identical 0.95 is required: a long candidate
+  // that merely shares the hit's first fact survives at 0.94.
+  assert.equal(nearDupDecision(candidate, [hit({ excerpt, cos: "0.94" })], 0.9).action, "save");
+});
+
+test("nearDupDecisionFetch fetches only a cut excerpt", async () => {
+  let fetches = 0;
+  const opts = {
+    fetchText: async () => {
+      fetches += 1;
+      return "fetched".repeat(60);
+    },
+  };
+  // The excerpt is the full text (not cut): no fetch, in-band drop.
+  const decision = await nearDupDecisionFetch(
+    ITEM().text,
+    [hit({ excerpt: "[decision] The deploy retry count for the loci server is 3 attempts." })],
+    0.9,
+    opts,
+  );
+  assert.deepEqual(decision, { action: "drop", existingId: "a".repeat(64) });
+  assert.equal(fetches, 0);
+});
+
+test("a cut excerpt triggers one fetch and keeps the candidate when the full text differs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const hitId = "a".repeat(64);
+  const cutExcerpt =
+    "[ops-fact] The loci deploy procedure runs in four steps on the work machine: first pull the feat/wiki-caps branch from origin and rebase it onto main, then run the node test suite for the extension and the uv pytest suite";
+  const excerpt = cutExcerpt + "…"; // the server's cut marker
+  assert.ok(excerpt.length <= 241 && excerpt.endsWith("…"));
+  const fullText =
+    cutExcerpt +
+    ", then restart the running pi session so the new server binary is picked up. The verification deploy uses 5 retry attempts, raised from 3 on 2026-12-26 after the flaky port test was fixed.";
+  const fetchCalls = [];
+  const client = {
+    isReady: () => true,
+    async callTool(name, args) {
+      if (name === "loci_recall") {
+        return {
+          text: `1. ${hitId} score=0.95 cos=0.94 topic=uncategorized project=loci created_at=2026-12-26T00:00:00+00:00\n   ${excerpt}`,
+          isError: false,
+        };
+      }
+      if (name === "loci_fetch") {
+        fetchCalls.push(args);
+        return { text: fullText, isError: false };
+      }
+      return { text: "error: unexpected tool", isError: true };
+    },
+  };
+  const logs = [];
+  const result = await validateAndEnqueue([ITEM({ type: "ops-fact", text: LONG_FACT })], {
+    client,
+    stateDir: dir,
+    sessionId: "sess-1",
+    project: "loci",
+    extractor: "test",
+    threshold: 0.9,
+    maxItems: 8,
+    log: (line) => logs.push(line),
+  });
+  // The excerpt shares the first fact, but the fetched text differs in
+  // numbers: the candidate is kept as a correction, never dropped.
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.dropped, 0);
+  assert.ok(result.queued[0].text.startsWith("[ops-fact] Corrects earlier note:"));
+  assert.deepEqual(fetchCalls, [{ memory_id: hitId }]); // exactly one fetch
+  assert.deepEqual(logs, []);
+});
+
+test("a failed fetch keeps the candidate and logs one line", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const hitId = "b".repeat(64);
+  const excerpt =
+    "[ops-fact] The loci deploy procedure runs in four steps on the work machine: first pull the branch and rebase it onto main before the test suite runs…";
+  const client = {
+    isReady: () => true,
+    async callTool(name) {
+      if (name === "loci_recall") {
+        return {
+          text: `1. ${hitId} score=0.95 cos=0.94 topic=uncategorized project=loci created_at=2026-12-26T00:00:00+00:00\n   ${excerpt}`,
+          isError: false,
+        };
+      }
+      return { text: "error: server down", isError: true };
+    },
+  };
+  const logs = [];
+  const result = await validateAndEnqueue([ITEM({ type: "ops-fact", text: LONG_FACT })], {
+    client,
+    stateDir: dir,
+    sessionId: "sess-1",
+    project: "loci",
+    extractor: "test",
+    threshold: 0.9,
+    maxItems: 8,
+    log: (line) => logs.push(line),
+  });
+  // A failed fetch is not a duplicate: the candidate is kept, one line logged.
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.dropped, 0);
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].startsWith("extract near-dup fetch failed"), logs[0]);
 });
 
 // -- the compaction harvest (§4.2) -------------------------------------------------
