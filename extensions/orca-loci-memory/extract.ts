@@ -300,8 +300,8 @@ function normalizeItem(raw: unknown): ExtractItem | null {
 const EXTRACT_OVERSIZE_CHARS = 1200;
 
 /**
- * Validation steps 2-3 of §4.4: keep known types, cap at eight, drop short
- * items, rule restatements, and mentions of the extractor prompt. Each
+ * Validation steps 2-3 of §4.4: keep known types (at most four objects,
+ * config extractMaxCands), drop short items, rule restatements, and mentions of the extractor prompt. Each
  * survivor's text carries its type tag (§3.5). Items over 1,200 characters
  * are kept and logged, not dropped (§6.1). `knownTexts` is the caller's
  * memory of what this session already extracted. `log` receives one
@@ -309,7 +309,7 @@ const EXTRACT_OVERSIZE_CHARS = 1200;
  */
 export function validateItems(
   rawItems: unknown[],
-  maxItems = 8,
+  maxItems = 4,
   knownTexts: string[] = [],
   log?: (line: string) => void,
 ): ExtractItem[] {

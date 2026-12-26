@@ -360,7 +360,7 @@ Run when all hold: hooks enabled for extraction; at least 12 new user or assista
 
 Input: the branch slice after the last extraction point. User and assistant text blocks only, each truncated to 2000 characters as pi's own compaction does [V] `PI_DOCS/compaction.md:291`; tool results excluded by default and included up to 500 characters each when `LOCI_MEMORY_EXTRACT_TOOLS=on`. Total input capped at 24 000 characters; the oldest messages are dropped first. Redaction runs before the text leaves the process (§4.6).
 
-Model call: `ctx.modelRegistry.complete(model, { systemPrompt, messages: [{ role: "user", content: transcript }] }, { maxTokens: 1500, signal, cacheRetention: "none", sessionId })`, where `signal` aborts at 45 seconds [V] §2.1 "Nested model call". The system prompt asks for a JSON array of at most eight objects `{ type, text, project, evidence }`, with `type` from the tag list in §3.5, each `text` at most 400 characters and self-contained, and it states the exclusions of §3.4.
+Model call: `ctx.modelRegistry.complete(model, { systemPrompt, messages: [{ role: "user", content: transcript }] }, { maxTokens: 1500, signal, cacheRetention: "none", sessionId })`, where `signal` aborts at 45 seconds [V] §2.1 "Nested model call". The system prompt asks for a JSON array of at most four candidate objects `{ type, text, project, evidence }`, with `type` from the tag list in §3.5, each `text` at most 1000 characters and self-contained, and it states the exclusions of §3.4. Budget: four candidates of at most 1000 characters, within 1500 tokens and 45 seconds; see `docs/plan/2026-12-26-wiki-layer.md` for the caps design.
 
 Validation, in order, each step dropping items that fail:
 
