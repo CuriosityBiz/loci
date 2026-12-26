@@ -512,6 +512,80 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   assert.ok(logs[0].includes("timed out"), logs[0]);
 });
 
+test("the dedupe fetch is not started once the run deadline has passed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const hitId = "d".repeat(64);
+  const excerpt =
+    "[ops-fact] The loci deploy procedure runs in four steps on the work machine: first pull the branch and rebase it onto main before the test suite runs…";
+  const fetchCalls = [];
+  const client = {
+    isReady: () => true,
+    async callTool(name) {
+      if (name === "loci_recall") {
+        await new Promise((resolve) => setTimeout(resolve, 80)); // the recall eats the deadline
+        return {
+          text: `1. ${hitId} score=0.95 cos=0.94 topic=uncategorized project=loci created_at=2026-12-26T00:00:00+00:00\n   ${excerpt}`,
+          isError: false,
+        };
+      }
+      fetchCalls.push(name);
+      return { text: "unused", isError: false };
+    },
+  };
+  const logs = [];
+  const result = await validateAndEnqueue([ITEM({ type: "ops-fact", text: LONG_FACT })], {
+    client,
+    stateDir: dir,
+    sessionId: "sess-1",
+    project: "loci",
+    extractor: "test",
+    threshold: 0.9,
+    maxItems: 8,
+    deadlineMs: Date.now() + 40,
+    log: (line) => logs.push(line),
+  });
+  assert.deepEqual(fetchCalls, []); // the fetch was never started
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.dropped, 0);
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes("deadline exceeded"), logs[0]);
+});
+
+test("a dedupe fetch that outlives the run deadline is abandoned, candidate kept", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loci-extract-"));
+  const hitId = "e".repeat(64);
+  const excerpt =
+    "[ops-fact] The loci deploy procedure runs in four steps on the work machine: first pull the branch and rebase it onto main before the test suite runs…";
+  const client = {
+    isReady: () => true,
+    async callTool(name) {
+      if (name === "loci_recall") {
+        return {
+          text: `1. ${hitId} score=0.95 cos=0.94 topic=uncategorized project=loci created_at=2026-12-26T00:00:00+00:00\n   ${excerpt}`,
+          isError: false,
+        };
+      }
+      return new Promise(() => {}); // the fetch never settles
+    },
+  };
+  const logs = [];
+  const result = await validateAndEnqueue([ITEM({ type: "ops-fact", text: LONG_FACT })], {
+    client,
+    stateDir: dir,
+    sessionId: "sess-1",
+    project: "loci",
+    extractor: "test",
+    threshold: 0.9,
+    maxItems: 8,
+    deadlineMs: Date.now() + 150,
+    log: (line) => logs.push(line),
+  });
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.dropped, 0);
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].includes("deadline exceeded during"), logs[0]);
+});
+
 // -- the compaction harvest (§4.2) -------------------------------------------------
 
 test("harvestCompactionItems reads the durable sections only", () => {

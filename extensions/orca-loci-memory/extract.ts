@@ -889,12 +889,42 @@ export async function validateAndEnqueue(items: ExtractItem[], deps: PipelineDep
         decision = await nearDupDecisionFetch(item.text, parseRecallHits(res.text), deps.threshold, {
           log: deps.log,
           fetchText: async (memoryId) => {
-            const fetched = await client.callTool("loci_fetch", { memory_id: memoryId });
-            const text = typeof fetched.text === "string" ? fetched.text : "";
-            if (fetched.isError || text.startsWith("error:")) {
-              throw new Error(text.slice(0, 120) || "loci_fetch error");
+            // The respawn-and-retry wrapper (index.ts callLoci) can outlive
+            // the run's bound (§4.4), so the deadline is re-checked around
+            // the fetch: one past it is not started, one that crosses it is
+            // abandoned — the candidate is kept either way.
+            const deadline = deps.deadlineMs;
+            if (deadline !== undefined && Date.now() >= deadline) {
+              throw new Error("extract deadline exceeded before dedupe fetch");
             }
-            return text;
+            const fetchPromise = client.callTool("loci_fetch", { memory_id: memoryId }).then((fetched) => {
+              const text = typeof fetched.text === "string" ? fetched.text : "";
+              if (fetched.isError || text.startsWith("error:")) {
+                throw new Error(text.slice(0, 120) || "loci_fetch error");
+              }
+              return text;
+            });
+            if (deadline === undefined) return fetchPromise;
+            // A late rejection must not surface as unhandled once the race
+            // below has been lost.
+            fetchPromise.catch(() => {});
+            const remaining = Math.max(0, deadline - Date.now());
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              return await Promise.race([
+                fetchPromise,
+                new Promise<never>((_, reject) => {
+                  // The timer stays ref'd: it is bounded by the deadline and
+                  // cleared in the finally, so it can never keep a run alive.
+                  timer = setTimeout(
+                    () => reject(new Error("extract deadline exceeded during dedupe fetch")),
+                    remaining,
+                  );
+                }),
+              ]);
+            } finally {
+              if (timer !== undefined) clearTimeout(timer);
+            }
           },
         });
       } catch (err) {
