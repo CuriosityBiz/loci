@@ -206,17 +206,31 @@ test("a ~900-character candidate survives validation (the 1000-char raise)", () 
   assert.equal(items[0].text, LONG_FACT); // the tag is already present
 });
 
-test("restatements of the new 1000-character rule are dropped", () => {
-  const items = validateItems(
-    [
-      {
-        type: "preference",
-        text: "Target at most 1000 characters per memory, with the hard cap kept at 4000 by the extension guard.",
-      },
-      { type: "ops-fact", text: "The save target is now ≤1000 characters, raised from the old target on 2026-12-26." },
-    ],
-    8,
-  );
+// The three drop-list phrases of the 1000-char rule, each tested on its
+// own: an item must carry exactly one phrase so a drop can only be the
+// phrase under test (isRuleRestatement matches by substring).
+
+test("the 'at most 1000' drop-list phrase is dropped", () => {
+  const text = "Target at most 1000 per memory item, with the hard cap kept at 4000 by the extension guard.";
+  assert.ok(text.includes("at most 1000"));
+  assert.ok(!text.includes("≤1000") && !text.includes("1000 characters"));
+  const items = validateItems([{ type: "preference", text }], 8);
+  assert.equal(items.length, 0);
+});
+
+test("the '≤1000' drop-list phrase is dropped", () => {
+  const text = "The save target is now ≤1000, raised from the old value on 2026-12-26.";
+  assert.ok(text.includes("≤1000"));
+  assert.ok(!text.includes("at most 1000") && !text.includes("1000 characters"));
+  const items = validateItems([{ type: "ops-fact", text }], 8);
+  assert.equal(items.length, 0);
+});
+
+test("the '1000 characters' drop-list phrase is dropped", () => {
+  const text = "Each memory may carry 1000 characters before the extension guard trims it.";
+  assert.ok(text.includes("1000 characters"));
+  assert.ok(!text.includes("at most 1000") && !text.includes("≤1000"));
+  const items = validateItems([{ type: "ops-fact", text }], 8);
   assert.equal(items.length, 0);
 });
 
