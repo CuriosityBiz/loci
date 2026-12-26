@@ -230,19 +230,28 @@ test("validateItems logs an oversize item over 1200 characters and keeps it", ()
   assert.equal(lines.length, 1); // the short item logged nothing
 });
 
-test("a candidate 8x its hit drops at 0.95+ but not at 0.94 (the length-ratio rule)", () => {
-  const excerpt = "[ops-fact] The server listens on port 8080 for the loci API.";
-  const candidate =
-    "[ops-fact] The server listens on port 8080 for the loci API. " +
-    "The listening address was recorded with the rest of the deployment notes for the loci stack, and the port value stayed the same across every recorded change to the stack, so the note keeps the single value that all of the recordings share. The deployment notes for the loci stack also record the restart procedure and the verification steps that follow a restart, and every one of those recordings keeps the port value unchanged.";
-  assert.ok(candidate.length / excerpt.length >= 4, `ratio ${candidate.length / excerpt.length}`);
-  assert.deepEqual(nearDupDecision(candidate, [hit({ excerpt, cos: "0.96" })], 0.9), {
-    action: "drop",
-    existingId: "a".repeat(64),
-  });
-  // Outside the band a near-identical 0.95 is required: a long candidate
-  // that merely shares the hit's first fact survives at 0.94.
-  assert.equal(nearDupDecision(candidate, [hit({ excerpt, cos: "0.94" })], 0.9).action, "save");
+test("the length-ratio rule drops in-band at the threshold and outside only at 0.95", () => {
+  const excerpt = "h".repeat(100);
+  const at = (len, cos) => nearDupDecision("c".repeat(len), [hit({ excerpt, cos })], 0.9).action;
+  // In band [0.5, 2]: the bare threshold (0.90) suffices.
+  assert.equal(at(50, "0.90"), "drop"); // 0.5x
+  assert.equal(at(200, "0.90"), "drop"); // 2x
+  assert.equal(at(100, "0.89"), "save"); // below the threshold at all
+  // Outside the band but within four times: a near-identical 0.95 is required.
+  assert.equal(at(300, "0.94"), "save"); // 3x at 0.94
+  assert.equal(at(300, "0.95"), "drop"); // 3x at 0.95
+  assert.equal(at(30, "0.94"), "save"); // 0.3x at 0.94
+  assert.equal(at(30, "0.95"), "drop"); // 0.3x at 0.95
+});
+
+test("a candidate at or beyond four times the hit never drops, whatever the cosine", () => {
+  const excerpt = "h".repeat(100);
+  const at = (len, cos) => nearDupDecision("c".repeat(len), [hit({ excerpt, cos })], 0.9).action;
+  // "outside four times never" (design §6.3/§12.3): 4x and 8x stay even at 0.96.
+  assert.equal(at(400, "0.96"), "save");
+  assert.equal(at(800, "0.96"), "save");
+  // The mirror side: a quarter or less of the hit never drops either.
+  assert.equal(at(25, "0.96"), "save");
 });
 
 test("nearDupDecisionFetch fetches only a cut excerpt", async () => {
@@ -250,7 +259,7 @@ test("nearDupDecisionFetch fetches only a cut excerpt", async () => {
   const opts = {
     fetchText: async () => {
       fetches += 1;
-      return "fetched".repeat(60);
+      return ITEM().text; // the fetched full text of the hit
     },
   };
   // The excerpt is the full text (not cut): no fetch, in-band drop.

@@ -393,10 +393,14 @@ export interface NearDupDecision {
 }
 
 /**
- * The length-ratio rule of design §6.3 (amendment 12.3): at the bare threshold
- * a candidate counts as a duplicate only when its length is between half and
- * twice the hit's length; outside that band a near-identical 0.95 is required,
- * so a long candidate that merely shares the hit's first fact survives.
+ * The length-ratio rule of design §6.3 (amendment 12.3): "a first hit at
+ * 0.90 or above counts as duplicate only when the candidate's length is
+ * between half and twice the hit's length; outside that range require
+ * 0.95, and outside four times never." In band [0.5, 2] the bare threshold
+ * suffices; in (0.25, 0.5) and (2, 4) a near-identical 0.95 is required;
+ * at or beyond four times either way the candidate is never a duplicate,
+ * whatever the cosine — a long candidate that merely shares the hit's
+ * first fact survives.
  */
 export function lengthRatioAllowsDrop(
   candidateLen: number,
@@ -406,6 +410,7 @@ export function lengthRatioAllowsDrop(
 ): boolean {
   if (hitLen <= 0) return cos >= 0.95;
   const ratio = candidateLen / hitLen;
+  if (ratio >= 4 || ratio <= 0.25) return false; // outside four times: never
   const inBand = ratio >= 0.5 && ratio <= 2;
   return cos >= (inBand ? threshold : Math.max(threshold, 0.95));
 }
