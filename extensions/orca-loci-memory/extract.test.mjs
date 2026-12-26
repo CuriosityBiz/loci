@@ -107,7 +107,7 @@ test("validateItems drops rule restatements and mentions of the prompt", () => {
   const items = validateItems(
     [
       { type: "decision", text: "Never save secrets or credentials, and keep each save self-contained." },
-      { type: "decision", text: "The extractor prompt asks for a json array of at most eight objects." },
+      { type: "decision", text: "The extractor prompt asks for a json array of at most four objects." },
       ITEM(),
     ],
     8,

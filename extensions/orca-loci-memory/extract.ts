@@ -34,10 +34,10 @@ export type KnownType = (typeof KNOWN_TYPES)[number];
 
 const TAG_RE = /^\[(decision|preference|ops-fact|project-state|how-to|hypothesis)\]\s*/i;
 
-/** The extractor system prompt (§4.4): JSON array, ≤ 8 objects, §3.4 exclusions. */
+/** The extractor system prompt (§4.4): JSON array, ≤ 4 objects, §3.4 exclusions. */
 export const EXTRACT_SYSTEM_PROMPT = [
   "You extract durable learnings from a coding-session transcript.",
-  "Reply with ONLY a JSON array of at most eight objects, each shaped:",
+  "Reply with ONLY a JSON array of at most four objects, each shaped:",
   '{"type": <one of: decision, preference, ops-fact, project-state, how-to, hypothesis>,',
   ' "text": <one self-contained fact, at most 1000 characters, naming the project and',
   " subject, no pronouns that need the session, no relative time>,",
@@ -184,7 +184,7 @@ const RULE_PHRASES = [
 /** Phrases that betray the item as a mention of the extractor prompt itself. */
 const PROMPT_PHRASES = [
   "json array",
-  "eight objects",
+  "four objects",
   "extractor prompt",
   "the prompt asks",
   "return only json",
