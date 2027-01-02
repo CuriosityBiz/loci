@@ -1,0 +1,45 @@
+name: Loci tests
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test extensions/orca-loci-memory/*.test.mjs
+
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: loci
+          persist-credentials: false
+      # pyproject.toml resolves mem-core from a sibling checkout.
+      - uses: actions/checkout@v4
+        with:
+          repository: CuriosityBiz/mem-core
+          ref: 8bfe6f6484e5d423019c83f1a0f45ad9677c354e
+          path: mem-core
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - working-directory: loci
+        env:
+          MEM_CORE_REQUIRE_LANCEDB: "1"
+        run: uv run --frozen --python 3.14 --with lancedb==0.42.1 pytest -q -rs

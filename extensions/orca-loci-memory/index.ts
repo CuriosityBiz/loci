@@ -643,10 +643,10 @@ export default function (pi: ExtensionAPI) {
    * extraction-point entry. Started detached by agent_settled and never
    * awaited by a handler (§0 item 7).
    */
-  const runExtraction = async (ctx: ExtensionContext, pointId: string, entries: Array<Record<string, unknown>>): Promise<void> => {
+  const runExtraction = async (ctx: ExtensionContext, pointId: string, entries: Array<Record<string, unknown>>, until = Infinity): Promise<void> => {
     const config = S.config;
     if (!config) return;
-    const deadline = Date.now() + config.extractTimeoutS * 1000;
+    const deadline = Math.min(until, Date.now() + config.extractTimeoutS * 1000);
     S.inFlightDeadline = deadline;
     try {
       log(`extract start ${S.sessionId}`);
@@ -689,6 +689,7 @@ export default function (pi: ExtensionAPI) {
       } finally {
         clearTimeout(timer);
       }
+      if (Date.now() >= until) return; // Ignore late completions after quit.
       log(`extract model ${config.extractor} ${Date.now() - started}ms`);
       const stopReason = (response as { stopReason?: string }).stopReason;
       if (stopReason === "error" || stopReason === "aborted") {
@@ -788,13 +789,29 @@ export default function (pi: ExtensionAPI) {
     const config = S.config;
     try {
       log(`shutdown ${event.reason}`);
-      // An extraction in flight keeps its own deadline; no model call starts here.
+      // Finish an active window before looking for unprocessed turns.
       const flight = S.inFlight;
       if (flight && config) {
         const waitMs = Math.max(0, S.inFlightDeadline - Date.now()) + 1000;
         await withTimeout(Promise.allSettled([flight]), waitMs).catch(() =>
           log(`shutdown: extraction still running after ${waitMs}ms; its queue lines stay on disk`),
         );
+      }
+      // On interactive quit only, consider the unprocessed tail regardless of
+      // the idle batching threshold and cooldown. Reuse all normal filters.
+      if (event.reason === "quit" && ctx.mode === "tui" && config && !S.inFlight &&
+          extractionAllowed() && config.extractor !== "none" && config.shutdownFlushS > 0) {
+        const entries = branchEntries(ctx);
+        const point = leafId(ctx);
+        if (point && countTextMessages(entriesAfter(entries, S.lastExtractPoint)) > 0 &&
+            acquireLock(config.stateDir)) {
+          const ms = config.shutdownFlushS * 1000;
+          S.inFlight = runExtraction(ctx, point, entries, Date.now() + ms).finally(() => {
+            releaseLock(config.stateDir);
+            S.inFlight = null;
+          });
+          await withTimeout(S.inFlight, ms).catch(err => log(`shutdown extraction incomplete: ${err}`));
+        }
       }
       // Flush what is on disk, bounded. Skipped while an extraction still runs:
       // it flushes its own lines, and two flushes must not interleave.
