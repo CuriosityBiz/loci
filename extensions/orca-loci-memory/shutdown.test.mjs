@@ -35,7 +35,7 @@ async function session(t, options = {}) {
         inputs.push(text);
         if (options.stall) return new Promise(() => {});
         const day = text.includes("Tuesday") ? "Tuesday" : "Monday";
-        const item = { type: "decision", project: "atlas", evidence: "user message",
+        const item = { type: "decision", project: "atlas", evidence: options.evidence ?? "user message",
           text: "The Atlas project weekly release meeting is on " + day + "." };
         return { content: [{ type: "text", text: JSON.stringify(options.noFacts ? [] : [item]) }] };
       },
@@ -44,7 +44,7 @@ async function session(t, options = {}) {
   await hooks.session_start({}, ctx);
   async function turn(text) {
     for (const [role, content] of [["user", text], ["assistant", "Understood."]])
-      entries.push({ id: String(entries.length), type: "message", message: { role, content } });
+      entries.push({ id: String(entries.length), type: "message", message: { role, content, timestamp: options.timestamp } });
     await hooks.agent_settled({}, ctx);
     await new Promise(resolve => setImmediate(resolve));
   }
@@ -114,4 +114,18 @@ test("an unresponsive extractor cannot block exit indefinitely", { timeout: 3500
   await s.quit();
   assert.equal(s.inputs.length, 1);
   assert.deepEqual(s.saves, []);
+});
+
+test("quit sends the source-anchored schedule to loci_save", async t => {
+  const s = await session(t, {
+    timestamp: Date.parse("2027-01-02T00:43:00Z"), evidence: "schedule:1",
+    env: { LOCI_MEMORY_TIMEZONE: "America/Los_Angeles" },
+  });
+  const source = "Move next Monday's meeting to Tuesday.";
+  await s.turn(source);
+  await s.quit();
+  assert.match(s.inputs[0], /schedule:1 event_date=2027-01-05 previous_date=2027-01-04/);
+  assert.deepEqual(s.saves, [
+    "[decision] event_date=2027-01-05 previous_date=2027-01-04 tz=America/Los_Angeles | source: " + source,
+  ]);
 });
