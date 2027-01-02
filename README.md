@@ -70,8 +70,12 @@ model being asked to manage memory:
   are temp-file + rename and merge into a fresh re-read, so a killed flush
   or a concurrent extraction cannot drop lines). A run killed before it
   queued anything leaves its candidates to a later session's extraction.
-  Shutdown waits only for an in-flight extraction, then flushes;
-  extraction never starts at shutdown.
+  On interactive terminal quit, after waiting for any active extraction, the
+  extension checks remaining messages once even below the idle threshold or
+  during cooldown. This may call the configured extractor for a single exchange.
+  The additional wait uses LOCI_MEMORY_SHUTDOWN_FLUSH_S (default 5 seconds).
+  A timeout or forced exit can leave facts uncaptured. The usual queue flush
+  follows when no extraction remains active. Other modes skip this final pass.
 
 State lives under `LOCI_MEMORY_DIR` (default `~/.local/share/loci/pi-hooks`):
 `pending.jsonl`, `saved.jsonl`, `failed.jsonl`, `extract.lock`, `hook.log`
@@ -120,6 +124,7 @@ extensions in open sessions.
 ```bash
 uv run pytest -q                 # the MCP server suite (offline)
 node --test extensions/orca-loci-memory/guard.test.mjs     # secret gate fixtures
+node --test extensions/orca-loci-memory/shutdown.test.mjs  # interactive quit with fake model and MCP
 node --test extensions/orca-loci-memory/extract.test.mjs   # extraction parse/validate
 LOCI_E2E=1 uv run pytest -q tests/pi_hooks/               # end-to-end through real pi sessions
 ```
