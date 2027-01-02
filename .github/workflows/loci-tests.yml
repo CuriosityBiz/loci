@@ -40,4 +40,6 @@ jobs:
         with:
           enable-cache: false
       - working-directory: loci
-        run: uv run --frozen --python 3.14 pytest -q
+        env:
+          MEM_CORE_REQUIRE_LANCEDB: "1"
+        run: uv run --frozen --python 3.14 --with lancedb==0.42.1 pytest -q -rs
