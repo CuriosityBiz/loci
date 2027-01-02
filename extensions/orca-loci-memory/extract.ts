@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { schedule } from "./schedule.ts";
 import { findSecret } from "./guard.ts";
 import { parseRecallHits, type LociClient, type RecallHit } from "./loci-client.ts";
 
@@ -54,6 +55,8 @@ export const EXTRACT_SYSTEM_PROMPT = [
   "ticket and release names, nonces and markers) when they are part of the fact.",
   "A nonce or marker in a user statement is part of the fact; copy it verbatim.",
   "Copy numbers and dates exactly.",
+  "For a user turn marked [schedule:N ...], use schedule:N as evidence if saving that meeting.",
+  "Never infer an exact date for an unanchored weekday or turn a weekly rule into a single date.",
   "Only what the user puts on the record in their own messages counts as a fact.",
   "What the assistant narrates, quotes or observes on its own (paths it searched,",
   "results of its own calls, what a store or service holds as it reports them) is",
@@ -391,6 +394,8 @@ export function nearDupDecision(itemText: string, hits: RecallHit[], threshold: 
   if (first.cos === "" || first.cos === "-") return { action: "save" };
   const cos = Number.parseFloat(first.cos);
   if (!Number.isFinite(cos) || cos < threshold) return { action: "save" };
+  const rule = (s: string) => /RRULE:FREQ=WEEKLY;BYDAY=([A-Z]{2})/.exec(s)?.[1];
+  if (rule(itemText) && rule(itemText) !== rule(first.excerpt)) return { action: "correction" };
   if (isCorrectionText(itemText)) return { action: "correction" };
   if (differsInNumberDateOrNegation(itemText, first.excerpt)) return { action: "correction" };
   return { action: "drop", existingId: first.memoryId };
@@ -670,18 +675,27 @@ function extractText(content: unknown): string {
  */
 export function buildTranscriptSlice(
   entries: Array<Record<string, unknown>>,
-  opts: { includeTools: boolean; maxChars: number },
+  opts: { includeTools: boolean; maxChars: number; schedules?: Map<string, string> },
 ): string {
   const parts: string[] = [];
+  const annotations = new Map<string, [string, string]>();
+  const zone = process.env.LOCI_MEMORY_TIMEZONE || Intl.DateTimeFormat().resolvedOptions().timeZone;
   for (const entry of entries) {
     if (!entry || entry.type !== "message") continue;
     const message = entry.message as
-      | { role?: string; content?: unknown; toolName?: string }
+      | { role?: string; content?: unknown; toolName?: string; timestamp?: unknown }
       | undefined;
     if (!message || typeof message.role !== "string") continue;
     if (message.role === "user" || message.role === "assistant") {
       const text = extractText(message.content).trim();
-      if (text) parts.push(`${message.role}: ${text.slice(0, 2000)}`);
+      const timing = opts.schedules && message.role === "user" && text.length <= 200 && !findSecret(text)
+        ? schedule(text, message.timestamp ?? entry.timestamp, zone) : undefined;
+      if (timing) {
+        const key = "schedule:" + (annotations.size + 1);
+        const line = `user: [${key} ${timing}] ${text}`;
+        annotations.set(line, [key, `${timing} | source: ${text}`]);
+        parts.push(line);
+      } else if (text) parts.push(`${message.role}: ${text.slice(0, 2000)}`);
     } else if (message.role === "toolResult" && opts.includeTools) {
       const text = extractText(message.content).trim();
       if (text) parts.push(`tool ${message.toolName ?? "?"}: ${text.slice(0, 500)}`);
@@ -700,6 +714,10 @@ export function buildTranscriptSlice(
         index = drop;
       }
     }
+  }
+  for (const line of kept) {
+    const annotation = annotations.get(line);
+    if (annotation) opts.schedules?.set(...annotation);
   }
   return kept.join("\n");
 }
@@ -776,6 +794,7 @@ export interface PipelineDeps {
   deadlineMs?: number;
   /** Rule texts an item must not repeat (the system prompt, §4.4 step 3). */
   knownTexts?: string[];
+  schedules?: Map<string, string>;
 }
 
 export interface PipelineResult {
@@ -790,7 +809,13 @@ export interface PipelineResult {
  * `loci:///pi/<project>/<type>`, the same one the loci-store skill uses.
  */
 export async function validateAndEnqueue(items: ExtractItem[], deps: PipelineDeps): Promise<PipelineResult> {
-  const validated = validateItems(items, deps.maxItems, deps.knownTexts ?? []);
+  const grounded = items.flatMap(item => {
+    const key = item?.evidence;
+    if (typeof key !== "string" || !key.startsWith("schedule:")) return [item];
+    const text = deps.schedules?.get(key);
+    return text ? [{ ...item, text }] : [];
+  });
+  const validated = validateItems(grounded, deps.maxItems, deps.knownTexts ?? []);
   const queued: QueueLine[] = [];
   let dropped = items.length - validated.length;
   for (const item of validated) {
