@@ -60,6 +60,7 @@ def configured_backend(
         "source_topics: {}\n"
         "default_topic: uncategorized\n"
         "vector_index:\n"
+        f"  store: {'lance' if backend == 'lancedb' else 'sqlite'}\n"
         f"  backend: {backend}\n"
         "  lancedb_path: ''\n"
         "  lancedb_table: memories\n",
