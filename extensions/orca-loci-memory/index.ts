@@ -650,8 +650,10 @@ export default function (pi: ExtensionAPI) {
     S.inFlightDeadline = deadline;
     try {
       log(`extract start ${S.sessionId}`);
+      const schedules = new Map<string, string>();
       const transcript = redact(
         buildTranscriptSlice(entriesAfter(entries, S.lastExtractPoint), {
+          schedules,
           includeTools: config.extractTools,
           maxChars: config.extractInputChars,
         }),
@@ -706,7 +708,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       log(`extract candidates ${parsed.length}`);
-      const result = await validateAndEnqueue(parsed, pipelineDeps(ctx, config.extractor, deadline));
+      const result = await validateAndEnqueue(parsed, { ...pipelineDeps(ctx, config.extractor, deadline), schedules });
       log(`extract dropped ${result.dropped}`);
       const flushed = await enqueueFlush(config.stateDir);
       log(`extract saved ${flushed.saved.map((id) => id.slice(0, 8)).join(",") || "-"}`);
